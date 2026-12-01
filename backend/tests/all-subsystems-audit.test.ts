@@ -180,17 +180,41 @@ describe('Full 7-Level Observability & All Subsystems Operational Verification',
     expect(dlpMatch.incidentType).toBe('DLP_MASS_EXFILTRATION');
   });
 
-  it('Zero-Malicious-Code Pre-Upload Staff Document Malware Scanner', () => {
-    // 1. Clean valid PDF must be ALLOWED with 0 findings
-    const cleanPdf = fileMalwareScanner.scanBuffer({
-      buffer: Buffer.from('%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\nClean NOUN HR Dossier Document\n%%EOF'),
-      fileName: 'Staff_Promotion_Dossier.pdf',
+  it('Zero-Malicious-Code Pre-Upload Staff Document Malware Scanner (Zero False Positives on Legitimate HR Files)', () => {
+    // 1. Clean Word/Adobe/Chrome-exported PDF with benign /OpenAction Fit, /EmbeddedFile font, and IT prose must be ALLOWED
+    const cleanWordPdf = fileMalwareScanner.scanBuffer({
+      buffer: Buffer.from(
+        '%PDF-1.7\n1 0 obj << /Type /Catalog /OpenAction [3 0 R /XYZ null 792 0] /Names << /EmbeddedFiles 4 0 R >> >> endobj\n' +
+        'Report discussing document.cookie and hook.js security posture for NOUN-HRMS.\n%%EOF'
+      ),
+      fileName: 'Dr.Bello.2026.noun.com.dossier.pdf',
       mimeType: 'application/pdf',
       uploaderEmail: 'staff@noun.edu.ng',
     });
-    expect(cleanPdf.allowed).toBe(true);
-    expect(cleanPdf.verdict).toBe('CLEAN_VERIFIED');
-    expect(cleanPdf.findings.length).toBe(0);
+    expect(cleanWordPdf.allowed).toBe(true);
+    expect(cleanWordPdf.verdict).toBe('CLEAN_VERIFIED');
+    expect(cleanWordPdf.findings.length).toBe(0);
+
+    // 1b. Clean Word .docx containing normal clickable https:// hyperlink (TargetMode="External") must be ALLOWED
+    const cleanDocxWithLink = fileMalwareScanner.scanBuffer({
+      buffer: Buffer.concat([
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+        Buffer.from('<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://noun.edu.ng" TargetMode="External"/>'),
+      ]),
+      fileName: 'NOUN_HRMS_Executive_Progress_Report.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    });
+    expect(cleanDocxWithLink.allowed).toBe(true);
+    expect(cleanDocxWithLink.findings.length).toBe(0);
+
+    // 1c. Clean JPEG image saved with .png extension (common WhatsApp/iPhone export) must be ALLOWED
+    const renamedBenignImage = fileMalwareScanner.scanBuffer({
+      buffer: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('JFIF\x00\x01\x01clean-photo-pixels')]),
+      fileName: 'staff_passport_photo.png',
+      mimeType: 'image/png',
+    });
+    expect(renamedBenignImage.allowed).toBe(true);
+    expect(renamedBenignImage.findings.length).toBe(0);
 
     // 2. EICAR virus test file must be BLOCKED
     const eicar = fileMalwareScanner.scanBuffer({
@@ -212,7 +236,10 @@ describe('Full 7-Level Observability & All Subsystems Operational Verification',
 
     // 4. Office document with VBA Macro / DDE cmd injection must be BLOCKED
     const macroDoc = fileMalwareScanner.scanBuffer({
-      buffer: Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('word/vbaProject.bin AutoOpen =CMD|powershell')]),
+      buffer: Buffer.concat([
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+        Buffer.from('word/vbaProject.bin Sub AutoOpen() =CMD|\' /C calc\'!A0'),
+      ]),
       fileName: 'payroll.docx',
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     });
