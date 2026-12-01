@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { db, getWATFormattedDate } from '../db/database.js';
 import { heuristicEngine } from '../threat/heuristic-engine.js';
 import { socEngine } from '../soc/soc-engine.js';
+import { ingestQueue } from '../ingest/ingest-queue.js';
 
 export const trafficRouter = Router();
 
@@ -90,10 +91,11 @@ function classifyPacket(log: any, index: number, total: number) {
   };
 }
 
-// GET /api/v1/traffic/live?systemId=ALL&limit=150
+// GET /api/v1/traffic/live?systemId=ALL&limit=300
 trafficRouter.get('/live', async (req: Request, res: Response) => {
-  const systemId = (req.query.systemId as string) || 'ALL';
-  const limit = Math.min(parseInt(req.query.limit as string) || 150, 500);
+  const rawSystemId = (req.query.systemId as string) || 'ALL';
+  const systemId = rawSystemId === 'ALL' ? 'ALL' : db.normalizeSystemId(rawSystemId);
+  const limit = Math.min(parseInt(req.query.limit as string) || 300, 1000);
   try {
     const rawLogs = await db.getRecentTelemetryLogs(systemId, limit);
     const logs = rawLogs.map((l, idx) => classifyPacket(l, idx, rawLogs.length));
@@ -106,15 +108,18 @@ trafficRouter.get('/live', async (req: Request, res: Response) => {
 
 // GET /api/v1/traffic/stats?systemId=ALL
 trafficRouter.get('/stats', async (req: Request, res: Response) => {
-  const systemId = (req.query.systemId as string) || 'ALL';
+  const rawSystemId = (req.query.systemId as string) || 'ALL';
+  const systemId = rawSystemId === 'ALL' ? 'ALL' : db.normalizeSystemId(rawSystemId);
   try {
-    const rawLogs = await db.getRecentTelemetryLogs(systemId, 500);
+    const rawLogs = await db.getRecentTelemetryLogs(systemId, 1000);
     const logs = rawLogs.map((l, idx) => classifyPacket(l, idx, rawLogs.length));
 
     const total = logs.length;
     const healthyGreenCount = logs.filter((l) => l.verdict === 'ALLOWED_HEALTHY').length;
     const unsuccessfulAmberCount = logs.filter((l) => l.verdict === 'UNSUCCESSFUL').length;
     const maliciousRedCount = logs.filter((l) => l.verdict === 'MALICIOUS_BLOCKED').length;
+    const nounHrmsCount = logs.filter((l) => l.system_id === 'NOUN-HRMS').length;
+    const watchSocCount = logs.filter((l) => l.system_id === 'THE-WATCH-SOC').length;
 
     const errors = unsuccessfulAmberCount + maliciousRedCount;
     const ok = healthyGreenCount;
@@ -153,6 +158,9 @@ trafficRouter.get('/stats', async (req: Request, res: Response) => {
       healthyGreenCount,
       unsuccessfulAmberCount,
       maliciousRedCount,
+      nounHrmsCount,
+      watchSocCount,
+      ingestStats: ingestQueue.getIngestStats(),
       avgLatency,
       slowRequests,
       topEndpoints,
@@ -169,6 +177,9 @@ trafficRouter.get('/stats', async (req: Request, res: Response) => {
       healthyGreenCount: 0,
       unsuccessfulAmberCount: 0,
       maliciousRedCount: 0,
+      nounHrmsCount: 0,
+      watchSocCount: 0,
+      ingestStats: {},
       avgLatency: 0,
       slowRequests: 0,
       topEndpoints: [],

@@ -6,6 +6,7 @@ import { advisorService } from '../advisor/advisor-service';
 import { notificationDispatcher } from '../alerts/notification-dispatcher';
 import { socEngine } from '../soc/soc-engine';
 import { realtimeAlertHub } from '../alerts/realtime-alert-hub';
+import { zeekEngine } from '../zeek/zeek-engine';
 
 export interface TelemetryPayload {
   systemId: string;
@@ -20,11 +21,24 @@ export interface TelemetryPayload {
   queryText?: string;
   errorMessage?: string;
   timestamp?: string;
+  direction?: 'INBOUND_REQ' | 'OUTBOUND_RES' | 'INBOUND_AND_OUTBOUND';
+  protocol?: string;
+  source?: string;
+  responseBytes?: number;
 }
 
 export class IngestQueue {
   private queue: TelemetryPayload[] = [];
   private isProcessing = false;
+  private ingestStats: Map<string, { totalReceived: number; lastReceivedAt: string; lastPath: string; lastClientIp: string }> = new Map();
+
+  public getIngestStats(): Record<string, { totalReceived: number; lastReceivedAt: string; lastPath: string; lastClientIp: string }> {
+    const out: Record<string, { totalReceived: number; lastReceivedAt: string; lastPath: string; lastClientIp: string }> = {};
+    for (const [k, v] of this.ingestStats.entries()) {
+      out[k] = v;
+    }
+    return out;
+  }
 
   /**
    * Pushes telemetry item to queue with zero delay
@@ -62,7 +76,6 @@ export class IngestQueue {
 
   public async processItem(item: TelemetryPayload): Promise<void> {
     const {
-      systemId,
       method,
       path,
       statusCode,
@@ -73,7 +86,22 @@ export class IngestQueue {
       queryLatencyMs,
       queryText,
       errorMessage,
+      timestamp,
+      direction,
+      protocol,
+      source,
+      responseBytes,
     } = item;
+    const systemId = db.normalizeSystemId(item.systemId);
+    const createdAt = timestamp || new Date().toISOString();
+
+    const prevStats = this.ingestStats.get(systemId);
+    this.ingestStats.set(systemId, {
+      totalReceived: (prevStats?.totalReceived || 0) + 1,
+      lastReceivedAt: createdAt,
+      lastPath: path || '/',
+      lastClientIp: clientIp || '127.0.0.1',
+    });
 
     // 0. Pre-evaluate heuristic threat signature so packet capture logs exact verdict
     const preThreatMatch = heuristicEngine.evaluate({
@@ -87,7 +115,7 @@ export class IngestQueue {
     // Active SOC Firewall check: Log firewall drop if IP is blacklisted, and return early for non-exploit traffic
     if (socEngine.isIpBlocked(clientIp)) {
       socEngine.recordBlockedRequest(clientIp);
-      await db.saveTelemetryLog({
+      const blockedLog = {
         id: `tel-blocked-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
         system_id: systemId,
         method: method || 'GET',
@@ -104,14 +132,18 @@ export class IngestQueue {
           threatClassification: preThreatMatch.detected
             ? preThreatMatch.threatClassification
             : 'Quarantined IP Firewall Drop',
-          direction: 'INBOUND_REQ',
-          protocol: 'HTTPS/TLSv1.3',
+          direction: direction || 'INBOUND_REQ',
+          protocol: protocol || 'HTTPS/TLSv1.3',
+          source: source || 'SENTINEL_AGENT',
           sourcePort: 49152 + Math.floor(Math.random() * 15000),
           destIp: `10.20.1.55 (${systemId})`,
           destPort: 443,
           lengthBytes: 420 + (payloadSnippet ? payloadSnippet.length : 0),
         }),
-      });
+        created_at: createdAt,
+      };
+      await db.saveTelemetryLog(blockedLog);
+      zeekEngine.ingestTelemetryLog(blockedLog);
       if (!preThreatMatch.detected && queryLatencyMs === undefined && !queryText) {
         return;
       }
@@ -124,7 +156,7 @@ export class IngestQueue {
       : 'ALLOWED_HEALTHY';
 
     // 1. Save standard telemetry log with Wireshark packet dissection metadata
-    await db.saveTelemetryLog({
+    const savedLog = {
       id: `tel-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
       system_id: systemId,
       method: method || 'GET',
@@ -139,14 +171,20 @@ export class IngestQueue {
       headers_json: JSON.stringify({
         verdict: packetVerdict,
         threatClassification: preThreatMatch.detected ? preThreatMatch.threatClassification : undefined,
-        direction: packetVerdict === 'MALICIOUS_BLOCKED' ? 'INBOUND_REQ' : 'INBOUND_AND_OUTBOUND',
-        protocol: 'HTTPS/TLSv1.3',
+        direction: direction || (packetVerdict === 'MALICIOUS_BLOCKED' ? 'INBOUND_REQ' : 'INBOUND_AND_OUTBOUND'),
+        protocol: protocol || 'HTTPS/TLSv1.3',
+        source: source || 'SENTINEL_AGENT',
         sourcePort: 49152 + Math.floor(Math.random() * 15000),
         destIp: `10.20.1.55 (${systemId})`,
         destPort: 443,
-        lengthBytes: 580 + (payloadSnippet ? payloadSnippet.length : 0) + ((statusCode || 200) < 400 ? 1240 : 220),
+        lengthBytes:
+          responseBytes ||
+          580 + (payloadSnippet ? payloadSnippet.length : 0) + ((statusCode || 200) < 400 ? 1240 : 220),
       }),
-    });
+      created_at: createdAt,
+    };
+    await db.saveTelemetryLog(savedLog);
+    zeekEngine.ingestTelemetryLog(savedLog);
 
     // 2. Track DB query metrics if reported
     if (queryLatencyMs !== undefined || queryText) {

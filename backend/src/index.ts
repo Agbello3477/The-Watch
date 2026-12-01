@@ -51,11 +51,19 @@ app.use((_req, res, next) => {
 });
 
 app.use(cors({
-  origin: '*', // Allow HRMS and any other registered system to call ingest
+  origin: '*', // Allow HRMS (frontend & backend) and any other registered system to call ingest
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Telemetry-Key', 'X-Telemetry-Signature'],
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'X-Telemetry-Key',
+    'X-Telemetry-Signature',
+    'X-System-Id',
+    'X-Requested-With',
+  ],
 }));
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.text({ type: 'text/plain', limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Active Self-Defense WAF & Permanent Cross-System IP Blocklist Enforcement Middleware
@@ -229,13 +237,15 @@ app.use(async (req, res, next) => {
 
 // Live Wireshark-Style Packet Capture for The Watch (THE-WATCH-SOC)
 app.use((req, res, next) => {
-  // Skip high-frequency telemetry ingest & background traffic polling so capture feed stays clean
+  // Skip high-frequency telemetry ingest & background traffic polling so NOUN-HRMS capture feed is never drowned out
   if (
     req.path.startsWith('/api/v1/telemetry/ingest') ||
     req.path.startsWith('/api/v1/traffic/') ||
     req.path.startsWith('/api/v1/zeek/') ||
     req.path.startsWith('/api/soc/zeek/') ||
-    req.path.startsWith('/api/v1/threats/stream')
+    req.path.startsWith('/api/v1/threats/stream') ||
+    req.path.startsWith('/api/mock/') ||
+    req.path === '/health'
   ) {
     return next();
   }
@@ -252,6 +262,27 @@ app.use((req, res, next) => {
 
     const threatMatch = (req as any).__watchThreatMatch;
     const isMalicious = Boolean(threatMatch?.detected);
+
+    // Suppress healthy internal SOC dashboard polling GETs so they don't crowd out real NOUN-HRMS traffic
+    const isInternalDashboardPolling =
+      !isMalicious &&
+      res.statusCode < 400 &&
+      ((req.method === 'GET' &&
+        (req.path.startsWith('/api/v1/overview') ||
+          req.path.startsWith('/api/v1/probes') ||
+          req.path.startsWith('/api/v1/incidents') ||
+          req.path.startsWith('/api/v1/queries') ||
+          req.path.startsWith('/api/v1/advisor') ||
+          req.path.startsWith('/api/v1/threats') ||
+          req.path.startsWith('/api/v1/soc/') ||
+          req.path.startsWith('/api/v1/tenants') ||
+          req.path.startsWith('/api/v1/users') ||
+          req.path.startsWith('/api/v1/auth/me'))) ||
+        req.path === '/api/v1/audit/track');
+
+    if (isInternalDashboardPolling) {
+      return;
+    }
     const verdict = isMalicious
       ? 'MALICIOUS_BLOCKED'
       : res.statusCode >= 400

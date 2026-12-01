@@ -874,59 +874,115 @@ class DatabaseManager {
   }
 
   // ===================== TELEMETRY LOGS =====================
+  public normalizeSystemId(systemId?: string): string {
+    const raw = String(systemId || '').trim();
+    if (!raw) return 'NOUN-HRMS';
+    const compact = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (compact === 'NOUNHRMS' || compact === 'HRMS' || compact === 'NOUNHRMSPORTAL') {
+      return 'NOUN-HRMS';
+    }
+    if (compact === 'THEWATCHSOC' || compact === 'THEWATCH' || compact === 'WATCHSOC') {
+      return 'THE-WATCH-SOC';
+    }
+    if (compact === 'CLINICEHR') {
+      return 'Clinic-EHR';
+    }
+    if (compact === 'SECURITYDISPATCH') {
+      return 'Security-Dispatch';
+    }
+    return raw;
+  }
+
   public async saveTelemetryLog(log: TelemetryLog): Promise<void> {
     if (!log.id) log.id = `tel-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`;
     if (!log.created_at) log.created_at = new Date().toISOString();
+
+    const safeLog: TelemetryLog = {
+      ...log,
+      id: String(log.id).slice(0, 64),
+      system_id: this.normalizeSystemId(log.system_id).slice(0, 64),
+      method: String(log.method || 'GET').toUpperCase().slice(0, 16),
+      path: String(log.path || '/').slice(0, 1024),
+      status_code: Number.isFinite(Number(log.status_code)) ? Number(log.status_code) : 200,
+      latency_ms: Number.isFinite(Number(log.latency_ms)) ? Number(log.latency_ms) : 0,
+      client_ip: String(log.client_ip || '127.0.0.1').slice(0, 64),
+      payload_snippet: log.payload_snippet ? String(log.payload_snippet).slice(0, 4000) : undefined,
+      user_agent: log.user_agent ? String(log.user_agent).slice(0, 512) : undefined,
+      headers_json: log.headers_json ? String(log.headers_json).slice(0, 4000) : undefined,
+      created_at: log.created_at,
+    };
 
     if (this.isPostgresConnected && this.pgPool) {
       try {
         await this.pgPool.query(
           `INSERT INTO telemetry_logs (id, system_id, method, path, status_code, latency_ms, client_ip, payload_snippet, user_agent, headers_json, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           ON CONFLICT (id) DO NOTHING`,
           [
-            log.id,
-            log.system_id,
-            log.method,
-            log.path,
-            log.status_code,
-            log.latency_ms,
-            log.client_ip,
-            log.payload_snippet || null,
-            log.user_agent || null,
-            log.headers_json || null,
-            log.created_at,
+            safeLog.id,
+            safeLog.system_id,
+            safeLog.method,
+            safeLog.path,
+            safeLog.status_code,
+            safeLog.latency_ms,
+            safeLog.client_ip,
+            safeLog.payload_snippet || null,
+            safeLog.user_agent || null,
+            safeLog.headers_json || null,
+            safeLog.created_at,
           ]
         );
-      } catch (e) {}
+      } catch (e: any) {
+        if (safeLog.system_id !== 'THE-WATCH-SOC') {
+          console.warn(`[DB] Telemetry insert fallback (${safeLog.system_id}):`, e?.message);
+        }
+      }
     }
 
-    this.memoryStore.telemetryLogs.unshift(log);
-    if (this.memoryStore.telemetryLogs.length > 2000) {
-      this.memoryStore.telemetryLogs.length = 2000;
+    this.memoryStore.telemetryLogs.unshift(safeLog);
+    if (this.memoryStore.telemetryLogs.length > 5000) {
+      // Partitioned retention: keep up to 3500 monitored-tenant logs (NOUN-HRMS, etc.) and 1500 THE-WATCH-SOC logs
+      const tenantLogs: TelemetryLog[] = [];
+      const watchLogs: TelemetryLog[] = [];
+      for (const entry of this.memoryStore.telemetryLogs) {
+        if (entry.system_id === 'THE-WATCH-SOC') {
+          if (watchLogs.length < 1500) watchLogs.push(entry);
+        } else {
+          if (tenantLogs.length < 3500) tenantLogs.push(entry);
+        }
+      }
+      this.memoryStore.telemetryLogs = [...tenantLogs, ...watchLogs].sort((a, b) => {
+        const tA = a.created_at ? new Date(a.created_at).getTime() : 0;
+        const tB = b.created_at ? new Date(b.created_at).getTime() : 0;
+        return tB - tA;
+      });
     }
   }
 
   public async getTelemetryLogs(systemId?: string, limit: number = 50): Promise<TelemetryLog[]> {
+    const normalizedId = systemId && systemId !== 'ALL' ? this.normalizeSystemId(systemId) : undefined;
+
     if (this.isPostgresConnected && this.pgPool) {
       try {
-        const query = systemId
+        const query = normalizedId
           ? 'SELECT * FROM telemetry_logs WHERE system_id = $1 ORDER BY created_at DESC LIMIT $2'
           : 'SELECT * FROM telemetry_logs ORDER BY created_at DESC LIMIT $1';
-        const params = systemId ? [systemId, limit] : [limit];
+        const params = normalizedId ? [normalizedId, limit] : [limit];
         const res = await this.pgPool.query(query, params);
         return res.rows;
       } catch (e) {}
     }
 
     let logs = this.memoryStore.telemetryLogs;
-    if (systemId) {
-      logs = logs.filter((l) => l.system_id === systemId);
+    if (normalizedId) {
+      logs = logs.filter((l) => l.system_id === normalizedId);
     }
     return logs.slice(0, limit);
   }
 
   public async getRecentTelemetryLogs(systemId: string = 'ALL', limit: number = 150): Promise<TelemetryLog[]> {
     const isAll = !systemId || systemId === 'ALL' || systemId === 'ALL_SYSTEMS';
+    const normalizedId = isAll ? 'ALL' : this.normalizeSystemId(systemId);
     const mergedMap = new Map<string, TelemetryLog>();
 
     if (this.isPostgresConnected && this.pgPool) {
@@ -938,7 +994,7 @@ class DatabaseManager {
             )
           : await this.pgPool.query(
               `SELECT * FROM telemetry_logs WHERE system_id = $1 ORDER BY created_at DESC LIMIT $2`,
-              [systemId, limit]
+              [normalizedId, limit]
             );
         for (const row of result.rows) {
           mergedMap.set(row.id, row);
@@ -948,7 +1004,7 @@ class DatabaseManager {
 
     const memLogs = isAll
       ? this.memoryStore.telemetryLogs
-      : this.memoryStore.telemetryLogs.filter((l) => l.system_id === systemId);
+      : this.memoryStore.telemetryLogs.filter((l) => l.system_id === normalizedId);
 
     for (const item of memLogs) {
       if (!mergedMap.has(item.id)) {

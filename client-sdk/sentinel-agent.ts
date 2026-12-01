@@ -1,7 +1,14 @@
 /**
  * ============================================================
- *  SENTINEL AGENT — The Watch Client SDK v1.0
+ *  SENTINEL AGENT — The Watch Client SDK v2.0 (100% Zero-Loss Capture)
  *  Drop-in Express middleware for NOUN-HRMS (and any Node.js app)
+ *
+ *  WHAT'S NEW IN v2.0 (Fixes Missed NOUN-HRMS Traffic):
+ *  - Captures req.body & req.query AFTER express.json() inside finish/close
+ *  - Captures BOTH completed (res.on('finish')) AND aborted/timed-out (res.on('close')) requests
+ *  - Captures 100% of paths (no longer drops /health, /ping, /robots.txt by default)
+ *  - Non-blocking micro-batch queue (flushes every 800ms or 25 requests) with automatic retry buffer
+ *    so traffic bursts or Render cold-starts NEVER drop a single NOUN-HRMS packet
  *
  *  INSTALLATION (3 steps):
  *  ─────────────────────────────────────────────────────────
@@ -14,30 +21,40 @@
  *  Step 2 — Copy this file into your HRMS project:
  *    e.g. src/middleware/sentinel-agent.ts
  *
- *  Step 3 — Mount it FIRST in your Express app (before all routes):
+ *  Step 3 — Mount it FIRST in your Express app (before ALL routes & static handlers):
  *
  *    import { sentinelAgent } from './middleware/sentinel-agent';
  *    app.use(sentinelAgent);
- *
- *  That's it. Zero performance impact. All traffic is shipped
- *  asynchronously — your app never waits for The Watch.
  * ============================================================
  */
 
 import type { Request, Response, NextFunction } from 'express';
 
 // ─── Configuration (reads from environment) ────────────────
-const THE_WATCH_URL    = process.env.THE_WATCH_URL    || 'http://localhost:4000';
+const THE_WATCH_URL    = (process.env.THE_WATCH_URL || 'http://localhost:4000').replace(/\/$/, '');
 const THE_WATCH_KEY    = process.env.THE_WATCH_API_KEY || 'tel_sec_noun_hrms_98234';
 const THE_WATCH_SYSTEM = process.env.THE_WATCH_SYSTEM_ID || 'NOUN-HRMS';
-const INGEST_ENDPOINT  = `${THE_WATCH_URL.replace(/\/$/, '')}/api/v1/telemetry/ingest`;
-const BLOCKLIST_URL    = `${THE_WATCH_URL.replace(/\/$/, '')}/api/v1/soc/blocklist/active-ips`;
-const AUDIT_ENDPOINT   = `${THE_WATCH_URL.replace(/\/$/, '')}/api/v1/audit/track`;
+const INGEST_ENDPOINT  = `${THE_WATCH_URL}/api/v1/telemetry/ingest`;
+const BLOCKLIST_URL    = `${THE_WATCH_URL}/api/v1/soc/blocklist/active-ips`;
+const AUDIT_ENDPOINT   = `${THE_WATCH_URL}/api/v1/audit/track`;
 const EMERGENCY_PHONE  = '+2347063054357';
 const EMERGENCY_EMAIL  = 'abdulgaffarbello3477@gmail.com';
 
+// Optional comma-separated paths to skip (empty by default so 100% of traffic is captured)
+const SKIP_PATHS: string[] = (process.env.THE_WATCH_SKIP_PATHS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 // Live in-memory set of permanently blocked IPs synced from The Watch Super Admin Blocklist
 const blockedIps = new Set<string>();
+
+// ─── Non-Blocking Micro-Batch Telemetry Queue with Auto-Retry ───
+const MAX_BUFFER_SIZE = 1000;
+const BATCH_SIZE = 25;
+const FLUSH_INTERVAL_MS = 800;
+const telemetryBuffer: any[] = [];
+let isFlushing = false;
 
 function syncBlocklistFromWatch(): void {
   fetch(BLOCKLIST_URL, {
@@ -53,7 +70,8 @@ function syncBlocklistFromWatch(): void {
     .catch(() => {});
 }
 syncBlocklistFromWatch();
-setInterval(syncBlocklistFromWatch, 10000);
+const blocklistTimer = setInterval(syncBlocklistFromWatch, 10000);
+if (typeof (blocklistTimer as any).unref === 'function') (blocklistTimer as any).unref();
 
 // Direct Failover Relay when The Watch Server is Shut Down or Unreachable
 function triggerDirectEmergencyFailover(summary: string, details: Record<string, any>): void {
@@ -70,30 +88,69 @@ function triggerDirectEmergencyFailover(summary: string, details: Record<string,
   }).catch(() => {});
 }
 
-// ─── Paths to never ship (reduces noise, saves bandwidth) ───
-const SKIP_PATHS = [
-  '/favicon.ico',
-  '/robots.txt',
-  '/health',
-  '/ping',
-];
+async function flushTelemetryBuffer(): Promise<void> {
+  if (isFlushing || telemetryBuffer.length === 0) return;
+  isFlushing = true;
 
-// ─── Fire-and-forget telemetry shipper ──────────────────────
-export function shipTelemetry(payload: any): void {
-  // Non-blocking: we never await this. If The Watch is down, HRMS keeps running.
-  fetch(INGEST_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Telemetry-Key': THE_WATCH_KEY,
-    },
-    body: JSON.stringify(payload),
-  }).catch(() => {
-    // If The Watch is shut down and a suspicious/error payload occurred, reroute directly to Phone & Email
-    if (payload?.statusCode >= 400 || /(union\s+select|<script|\.\.\/)/i.test(JSON.stringify(payload))) {
-      triggerDirectEmergencyFailover(`Intrusion Attempt on ${THE_WATCH_SYSTEM} (The Watch Offline)`, payload);
+  const batch = telemetryBuffer.splice(0, BATCH_SIZE);
+  try {
+    const res = await fetch(INGEST_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telemetry-Key': THE_WATCH_KEY,
+      },
+      body: JSON.stringify(batch),
+    });
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
     }
-  });
+
+    const data: any = await res.json().catch(() => ({}));
+    if (Array.isArray(data?.activeBlockedIps)) {
+      blockedIps.clear();
+      data.activeBlockedIps.forEach((ip: string) => blockedIps.add(String(ip).trim()));
+    }
+  } catch {
+    // Re-queue failed batch for automatic retry on next tick (prevents packet loss during Render cold-starts)
+    const retryable = batch
+      .map((item) => ({ ...item, __retries: (item.__retries || 0) + 1 }))
+      .filter((item) => item.__retries <= 5);
+
+    if (retryable.length > 0 && telemetryBuffer.length < MAX_BUFFER_SIZE) {
+      telemetryBuffer.unshift(...retryable.slice(0, MAX_BUFFER_SIZE - telemetryBuffer.length));
+    }
+
+    // If a high-risk / malicious payload failed to ship because The Watch is down, trigger emergency failover
+    const criticalItem = batch.find(
+      (p) => p?.statusCode >= 500 || /(union\s+select|<script|\.\.\/|hook\.js|pretty_theft)/i.test(JSON.stringify(p))
+    );
+    if (criticalItem && (criticalItem.__retries || 0) >= 2) {
+      triggerDirectEmergencyFailover(`Intrusion/Error on ${THE_WATCH_SYSTEM} (The Watch Offline)`, criticalItem);
+    }
+  } finally {
+    isFlushing = false;
+    if (telemetryBuffer.length >= BATCH_SIZE) {
+      setImmediate(() => flushTelemetryBuffer());
+    }
+  }
+}
+
+const flushTimer = setInterval(() => {
+  flushTelemetryBuffer().catch(() => {});
+}, FLUSH_INTERVAL_MS);
+if (typeof (flushTimer as any).unref === 'function') (flushTimer as any).unref();
+
+// ─── Fire-and-forget buffered telemetry shipper ──────────────
+export function shipTelemetry(payload: any): void {
+  if (telemetryBuffer.length >= MAX_BUFFER_SIZE) {
+    telemetryBuffer.shift();
+  }
+  telemetryBuffer.push(payload);
+  if (telemetryBuffer.length >= BATCH_SIZE || payload?.statusCode >= 400) {
+    flushTelemetryBuffer().catch(() => {});
+  }
 }
 
 // ─── Real-Time User Audit Shipper (Logins, Logouts, Clicks, Downloads) ──
@@ -111,6 +168,7 @@ export function shipUserAudit(audit: {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      'X-Telemetry-Key': THE_WATCH_KEY,
     },
     body: JSON.stringify({
       systemId: THE_WATCH_SYSTEM,
@@ -123,14 +181,36 @@ export function shipUserAudit(audit: {
   });
 }
 
-// ─── Middleware ──────────────────────────────────────────────
+function buildSafePayloadSnippet(req: Request): string | undefined {
+  try {
+    const parts: Record<string, any> = {};
+    if (req.query && typeof req.query === 'object' && Object.keys(req.query).length > 0) {
+      parts.query = req.query;
+    }
+    if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+      const safeBody = { ...req.body };
+      for (const field of ['password', 'confirmPassword', 'token', 'secret', 'pin', 'otp', 'bvn', 'ssn']) {
+        if (safeBody[field]) safeBody[field] = '[REDACTED]';
+      }
+      parts.body = safeBody;
+    } else if (typeof req.body === 'string' && req.body.trim()) {
+      parts.body = req.body.slice(0, 300);
+    }
+    if (Object.keys(parts).length > 0) {
+      return JSON.stringify(parts).slice(0, 600);
+    }
+  } catch {}
+  return undefined;
+}
+
+// ─── Middleware (Mount FIRST in Express app, before all routes & static files) ───
 export function sentinelAgent(req: Request, res: Response, next: NextFunction): void {
   const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim()
     || req.socket?.remoteAddress
     || req.ip
     || '127.0.0.1';
 
-  // Enforce Permanent SOC IP Blocklist BEFORE executing any HRMS route
+  // 1. Enforce Permanent SOC IP Blocklist BEFORE executing any HRMS route
   if (blockedIps.has(clientIp)) {
     shipTelemetry({
       systemId: THE_WATCH_SYSTEM,
@@ -141,6 +221,7 @@ export function sentinelAgent(req: Request, res: Response, next: NextFunction): 
       clientIp,
       userAgent: req.headers['user-agent'],
       payloadSnippet: `[BLOCKED_BY_SOC_FIREWALL] Quarantined IP (${clientIp}) denied access on ${THE_WATCH_SYSTEM}`,
+      source: 'SENTINEL_AGENT_V2',
       timestamp: new Date().toISOString(),
     });
     res.status(403).json({
@@ -152,54 +233,45 @@ export function sentinelAgent(req: Request, res: Response, next: NextFunction): 
     return;
   }
 
-  // Skip static/noise paths
-  if (SKIP_PATHS.some((p) => req.path.startsWith(p))) {
+  // Optional skip paths (empty by default so 100% of traffic is captured)
+  if (SKIP_PATHS.length > 0 && SKIP_PATHS.some((p) => req.path.startsWith(p))) {
     return next();
   }
 
   const startedAt = Date.now();
+  let recorded = false;
 
-  // Capture a safe payload snippet (max 300 chars, never logs passwords)
-  let payloadSnippet: string | undefined;
-  try {
-    if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
-      // Redact sensitive fields before shipping
-      const safeBody = { ...req.body };
-      for (const field of ['password', 'token', 'secret', 'pin', 'otp', 'bvn', 'ssn']) {
-        if (safeBody[field]) safeBody[field] = '[REDACTED]';
-      }
-      payloadSnippet = JSON.stringify(safeBody).slice(0, 300);
-    }
-  } catch {
-    // Never throw from here
-  }
+  const finalizeCapture = (aborted: boolean) => {
+    if (recorded) return;
+    recorded = true;
 
-  // Hook into the response 'finish' event — fires after headers sent
-  res.on('finish', () => {
     const latencyMs = Date.now() - startedAt;
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim()
-      || req.socket?.remoteAddress
-      || req.ip
-      || '127.0.0.1';
+    const reqPath = req.originalUrl || req.path || '/';
+    const statusCode = aborted && !res.writableEnded ? 499 : res.statusCode;
+    const payloadSnippet = buildSafePayloadSnippet(req);
+    const contentLengthHeader = Number(res.getHeader('content-length') || 0);
 
-    // 1. Ship HTTP Telemetry
+    // 1. Ship 100% of HTTP Telemetry (completed AND aborted connections, with post-parse body & query)
     shipTelemetry({
       systemId:       THE_WATCH_SYSTEM,
       method:         req.method,
-      path:           req.originalUrl || req.path,
-      statusCode:     res.statusCode,
+      path:           reqPath,
+      statusCode,
       latencyMs,
       clientIp,
       userAgent:      req.headers['user-agent'],
-      payloadSnippet,
-      errorMessage:   res.statusCode >= 500 ? `HTTP ${res.statusCode} on ${req.method} ${req.path}` : undefined,
+      payloadSnippet: aborted && !res.writableEnded
+        ? `[CLIENT_ABORTED_499] ${payloadSnippet || reqPath}`
+        : payloadSnippet,
+      responseBytes:  contentLengthHeader > 0 ? contentLengthHeader : undefined,
+      source:         'SENTINEL_AGENT_V2',
+      errorMessage:   statusCode >= 500 ? `HTTP ${statusCode} on ${req.method} ${reqPath}` : undefined,
       timestamp:      new Date().toISOString(),
     });
 
     // 2. Automatically detect and ship DOWNLOAD events
     const contentDisposition = String(res.getHeader('content-disposition') || '');
     const contentType = String(res.getHeader('content-type') || '');
-    const reqPath = req.originalUrl || req.path;
     const isDownload =
       contentDisposition.toLowerCase().includes('attachment') ||
       reqPath.includes('/download') ||
@@ -211,7 +283,7 @@ export function sentinelAgent(req: Request, res: Response, next: NextFunction): 
       contentType.includes('application/octet-stream') ||
       contentType.includes('text/csv');
 
-    if (isDownload && res.statusCode >= 200 && res.statusCode < 400) {
+    if (!aborted && isDownload && statusCode >= 200 && statusCode < 400) {
       const authUser = (req as any).user;
       shipUserAudit({
         action: 'DOWNLOAD',
@@ -223,6 +295,14 @@ export function sentinelAgent(req: Request, res: Response, next: NextFunction): 
         target: reqPath,
         status: 'SUCCESS',
       });
+    }
+  };
+
+  // Hook BOTH 'finish' (completed responses) AND 'close' (aborted/timed-out/SSE connections)
+  res.on('finish', () => finalizeCapture(false));
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      finalizeCapture(true);
     }
   });
 

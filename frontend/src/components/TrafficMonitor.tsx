@@ -59,6 +59,8 @@ interface TrafficStats {
   healthyGreenCount: number;
   unsuccessfulAmberCount: number;
   maliciousRedCount: number;
+  nounHrmsCount?: number;
+  watchSocCount?: number;
   avgLatency: number;
   slowRequests: number;
   topEndpoints: { endpoint: string; count: number }[];
@@ -94,12 +96,29 @@ function buildHexDumpRows(text: string): { offset: string; hex: string; ascii: s
   return rows;
 }
 
-export const TrafficMonitor: React.FC<{ selectedSystem: string }> = () => {
-  const [scopeSystem, setScopeSystem] = useState<'ALL' | 'NOUN-HRMS' | 'THE-WATCH-SOC'>('ALL');
+export const TrafficMonitor: React.FC<{ selectedSystem: string }> = ({ selectedSystem }) => {
+  const [scopeSystem, setScopeSystem] = useState<'ALL' | 'NOUN-HRMS' | 'THE-WATCH-SOC'>(() =>
+    selectedSystem === 'NOUN-HRMS'
+      ? 'NOUN-HRMS'
+      : selectedSystem === 'THE-WATCH-SOC'
+      ? 'THE-WATCH-SOC'
+      : 'ALL'
+  );
   const [verdictFilter, setVerdictFilter] = useState<'ALL' | 'ALLOWED_HEALTHY' | 'UNSUCCESSFUL' | 'MALICIOUS_BLOCKED'>('ALL');
   const [directionFilter, setDirectionFilter] = useState<'ALL' | 'INBOUND_REQ' | 'OUTBOUND_RES' | 'INBOUND_AND_OUTBOUND'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isPaused, setIsPaused] = useState<boolean>(false);
+
+  // Keep local capture scope synchronized with global Header system selector
+  useEffect(() => {
+    if (selectedSystem === 'NOUN-HRMS') {
+      setScopeSystem('NOUN-HRMS');
+    } else if (selectedSystem === 'THE-WATCH-SOC') {
+      setScopeSystem('THE-WATCH-SOC');
+    } else if (!selectedSystem || selectedSystem === 'ALL') {
+      setScopeSystem('ALL');
+    }
+  }, [selectedSystem]);
 
   const [packets, setPackets] = useState<WiresharkPacket[]>([]);
   const [stats, setStats] = useState<TrafficStats | null>(null);
@@ -112,7 +131,7 @@ export const TrafficMonitor: React.FC<{ selectedSystem: string }> = () => {
     try {
       const headers = buildRequestHeaders();
       const [liveRes, statsRes] = await Promise.all([
-        fetch(`${API_BASE}/traffic/live?systemId=${scopeSystem}&limit=180`, { headers }),
+        fetch(`${API_BASE}/traffic/live?systemId=${scopeSystem}&limit=300`, { headers }),
         fetch(`${API_BASE}/traffic/stats?systemId=${scopeSystem}`, { headers }),
       ]);
 
@@ -348,7 +367,8 @@ export const TrafficMonitor: React.FC<{ selectedSystem: string }> = () => {
             {stats?.total ?? packets.length}
           </div>
           <div className="text-[11px] text-slate-400 mt-1">
-            Avg Latency: <span className="text-cyan-300 font-mono">{stats?.avgLatency || 0}ms</span>
+            HRMS: <span className="text-emerald-300 font-mono font-bold">{stats?.nounHrmsCount ?? packets.filter((p) => p.system_id === 'NOUN-HRMS').length}</span>{' '}
+            • Avg: <span className="text-cyan-300 font-mono">{stats?.avgLatency || 0}ms</span>
           </div>
         </button>
 

@@ -701,126 +701,133 @@ export class ZeekEngine {
   }
 
   // ===================== REAL-TIME SYNC WITH PLATFORM TELEMETRY =====================
+  public ingestTelemetryLog(log: TelemetryLog): void {
+    if (!log.id || this.syncedTelemetryIds.has(log.id)) return;
+    this.syncedTelemetryIds.add(log.id);
+
+    const uid = deterministicUidFromId(log.id);
+    if (this.connMap.has(uid)) return;
+
+    let meta: any = {};
+    if (log.headers_json) {
+      try {
+        meta = typeof log.headers_json === 'string' ? JSON.parse(log.headers_json) : log.headers_json;
+      } catch {}
+    }
+
+    const ts = log.created_at || new Date().toISOString();
+    const tsWat = getWATFormattedDate(new Date(ts));
+    const origIp = log.client_ip || '127.0.0.1';
+    const origPort = meta.sourcePort || 51000 + (uid.charCodeAt(2) % 10000);
+    const respIp = log.system_id === 'THE-WATCH-SOC' ? '10.20.0.10' : '10.20.1.55';
+    const respPort = 443;
+    const status = Number(log.status_code || 200);
+    const verdict: 'ALLOWED_HEALTHY' | 'UNSUCCESSFUL' | 'MALICIOUS_BLOCKED' =
+      meta.verdict ||
+      (status === 403 && String(log.payload_snippet || '').includes('BLOCKED')
+        ? 'MALICIOUS_BLOCKED'
+        : status >= 400
+        ? 'UNSUCCESSFUL'
+        : 'ALLOWED_HEALTHY');
+
+    const connState =
+      verdict === 'MALICIOUS_BLOCKED' ? 'REJ' : verdict === 'UNSUCCESSFUL' ? 'RSTO' : 'SF';
+    const reqBytes = 420 + (log.payload_snippet ? log.payload_snippet.length : 0);
+    const respBytes = status < 400 ? 1840 : 290;
+
+    this.ingestConn({
+      ts,
+      ts_wat: tsWat,
+      uid,
+      system_id: log.system_id || 'NOUN-HRMS',
+      'id.orig_h': origIp,
+      'id.orig_p': origPort,
+      'id.resp_h': respIp,
+      'id.resp_p': respPort,
+      proto: 'tcp',
+      service: 'ssl',
+      duration: Number(((log.latency_ms || 18) / 1000).toFixed(3)),
+      orig_bytes: reqBytes,
+      resp_bytes: respBytes,
+      conn_state: connState,
+      history: connState === 'SF' ? 'ShADadFf' : 'ShADr',
+      orig_pkts: 6,
+      resp_pkts: status < 400 ? 12 : 4,
+      community_id: `1:${uid.slice(1, 15)}=`,
+      verdict,
+    });
+
+    this.ingestHttp({
+      ts,
+      ts_wat: tsWat,
+      uid,
+      'id.orig_h': origIp,
+      'id.orig_p': origPort,
+      'id.resp_h': respIp,
+      'id.resp_p': respPort,
+      trans_depth: 1,
+      method: log.method || 'GET',
+      host: log.system_id === 'THE-WATCH-SOC' ? 'the-watch-ow2w.onrender.com' : 'noun-hrms.onrender.com',
+      uri: log.path || '/',
+      version: '1.1',
+      user_agent: log.user_agent || 'Mozilla/5.0',
+      request_body_len: reqBytes,
+      response_body_len: respBytes,
+      status_code: status,
+      status_msg: status < 400 ? 'OK' : status === 403 ? 'Forbidden' : 'Error',
+      tags: verdict === 'MALICIOUS_BLOCKED' ? ['WAF_INTERCEPTED'] : [],
+    });
+
+    this.ingestSsl({
+      ts,
+      ts_wat: tsWat,
+      uid,
+      'id.orig_h': origIp,
+      'id.orig_p': origPort,
+      'id.resp_h': respIp,
+      'id.resp_p': respPort,
+      version: 'TLSv13',
+      cipher: 'TLS_AES_256_GCM_SHA384',
+      curve: 'x25519',
+      server_name: log.system_id === 'THE-WATCH-SOC' ? 'the-watch-ow2w.onrender.com' : 'noun-hrms.onrender.com',
+      resumed: false,
+      established: true,
+      ja3: deterministicHash(log.user_agent || origIp, 'md5'),
+      ja4: `t13d1516h2_${deterministicHash(origIp, 'md5').slice(0, 12)}_${deterministicHash(log.path || '/', 'md5').slice(0, 12)}`,
+      subject: `CN=${log.system_id === 'THE-WATCH-SOC' ? 'the-watch-ow2w.onrender.com' : 'noun-hrms.onrender.com'}`,
+      issuer: 'CN=GTS CA 1P5,O=Google Trust Services LLC,C=US',
+      validation_status: 'ok',
+    });
+
+    if (verdict === 'MALICIOUS_BLOCKED') {
+      this.ingestNotice({
+        ts,
+        ts_wat: tsWat,
+        uid,
+        'id.orig_h': origIp,
+        'id.orig_p': origPort,
+        'id.resp_h': respIp,
+        'id.resp_p': respPort,
+        proto: 'tcp',
+        note: 'TheWatch::Zeek_Policy_Violation',
+        msg: meta.threatClassification || `Malicious request intercepted on ${log.method} ${log.path}`,
+        sub: `Payload: ${(log.payload_snippet || '').slice(0, 90)}`,
+        severity: 'CRITICAL',
+        mitre_technique: 'T1190 Exploit Public-Facing Application',
+        actions: ['Notice::ACTION_LOG', 'Notice::ACTION_DROP'],
+        system_id: log.system_id || 'NOUN-HRMS',
+      });
+    }
+  }
+
   public async syncLivePlatformTraffic(): Promise<void> {
     try {
-      const logs: TelemetryLog[] = await db.getRecentTelemetryLogs('ALL', 50);
-      for (const log of logs) {
-        if (!log.id || this.syncedTelemetryIds.has(log.id)) continue;
-        this.syncedTelemetryIds.add(log.id);
-
-        const uid = deterministicUidFromId(log.id);
-        if (this.connMap.has(uid)) continue;
-
-        let meta: any = {};
-        if (log.headers_json) {
-          try {
-            meta = typeof log.headers_json === 'string' ? JSON.parse(log.headers_json) : log.headers_json;
-          } catch {}
-        }
-
-        const ts = log.created_at || new Date().toISOString();
-        const tsWat = getWATFormattedDate(new Date(ts));
-        const origIp = log.client_ip || '127.0.0.1';
-        const origPort = meta.sourcePort || 51000 + (uid.charCodeAt(2) % 10000);
-        const respIp = log.system_id === 'THE-WATCH-SOC' ? '10.20.0.10' : '10.20.1.55';
-        const respPort = 443;
-        const status = Number(log.status_code || 200);
-        const verdict: 'ALLOWED_HEALTHY' | 'UNSUCCESSFUL' | 'MALICIOUS_BLOCKED' =
-          meta.verdict ||
-          (status === 403 && String(log.payload_snippet || '').includes('BLOCKED')
-            ? 'MALICIOUS_BLOCKED'
-            : status >= 400
-            ? 'UNSUCCESSFUL'
-            : 'ALLOWED_HEALTHY');
-
-        const connState =
-          verdict === 'MALICIOUS_BLOCKED' ? 'REJ' : verdict === 'UNSUCCESSFUL' ? 'RSTO' : 'SF';
-        const reqBytes = 420 + (log.payload_snippet ? log.payload_snippet.length : 0);
-        const respBytes = status < 400 ? 1840 : 290;
-
-        this.ingestConn({
-          ts,
-          ts_wat: tsWat,
-          uid,
-          system_id: log.system_id || 'NOUN-HRMS',
-          'id.orig_h': origIp,
-          'id.orig_p': origPort,
-          'id.resp_h': respIp,
-          'id.resp_p': respPort,
-          proto: 'tcp',
-          service: 'ssl',
-          duration: Number(((log.latency_ms || 18) / 1000).toFixed(3)),
-          orig_bytes: reqBytes,
-          resp_bytes: respBytes,
-          conn_state: connState,
-          history: connState === 'SF' ? 'ShADadFf' : 'ShADr',
-          orig_pkts: 6,
-          resp_pkts: status < 400 ? 12 : 4,
-          community_id: `1:${uid.slice(1, 15)}=`,
-          verdict,
-        });
-
-        this.ingestHttp({
-          ts,
-          ts_wat: tsWat,
-          uid,
-          'id.orig_h': origIp,
-          'id.orig_p': origPort,
-          'id.resp_h': respIp,
-          'id.resp_p': respPort,
-          trans_depth: 1,
-          method: log.method || 'GET',
-          host: log.system_id === 'THE-WATCH-SOC' ? 'the-watch-ow2w.onrender.com' : 'noun-hrms.onrender.com',
-          uri: log.path || '/',
-          version: '1.1',
-          user_agent: log.user_agent || 'Mozilla/5.0',
-          request_body_len: reqBytes,
-          response_body_len: respBytes,
-          status_code: status,
-          status_msg: status < 400 ? 'OK' : status === 403 ? 'Forbidden' : 'Error',
-          tags: verdict === 'MALICIOUS_BLOCKED' ? ['WAF_INTERCEPTED'] : [],
-        });
-
-        this.ingestSsl({
-          ts,
-          ts_wat: tsWat,
-          uid,
-          'id.orig_h': origIp,
-          'id.orig_p': origPort,
-          'id.resp_h': respIp,
-          'id.resp_p': respPort,
-          version: 'TLSv13',
-          cipher: 'TLS_AES_256_GCM_SHA384',
-          curve: 'x25519',
-          server_name: log.system_id === 'THE-WATCH-SOC' ? 'the-watch-ow2w.onrender.com' : 'noun-hrms.onrender.com',
-          resumed: false,
-          established: true,
-          ja3: deterministicHash(log.user_agent || origIp, 'md5'),
-          ja4: `t13d1516h2_${deterministicHash(origIp, 'md5').slice(0, 12)}_${deterministicHash(log.path || '/', 'md5').slice(0, 12)}`,
-          subject: `CN=${log.system_id === 'THE-WATCH-SOC' ? 'the-watch-ow2w.onrender.com' : 'noun-hrms.onrender.com'}`,
-          issuer: 'CN=GTS CA 1P5,O=Google Trust Services LLC,C=US',
-          validation_status: 'ok',
-        });
-
-        if (verdict === 'MALICIOUS_BLOCKED') {
-          this.ingestNotice({
-            ts,
-            ts_wat: tsWat,
-            uid,
-            'id.orig_h': origIp,
-            'id.orig_p': origPort,
-            'id.resp_h': respIp,
-            'id.resp_p': respPort,
-            proto: 'tcp',
-            note: 'TheWatch::Zeek_Policy_Violation',
-            msg: meta.threatClassification || `Malicious request intercepted on ${log.method} ${log.path}`,
-            sub: `Payload: ${(log.payload_snippet || '').slice(0, 90)}`,
-            severity: 'CRITICAL',
-            mitre_technique: 'T1190 Exploit Public-Facing Application',
-            actions: ['Notice::ACTION_LOG', 'Notice::ACTION_DROP'],
-            system_id: log.system_id || 'NOUN-HRMS',
-          });
-        }
+      const [hrmsLogs, allLogs] = await Promise.all([
+        db.getRecentTelemetryLogs('NOUN-HRMS', 250),
+        db.getRecentTelemetryLogs('ALL', 250),
+      ]);
+      for (const log of [...hrmsLogs, ...allLogs]) {
+        this.ingestTelemetryLog(log);
       }
     } catch {}
   }
