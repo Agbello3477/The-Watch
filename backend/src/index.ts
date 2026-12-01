@@ -62,7 +62,7 @@ app.use(cors({
     'X-Requested-With',
   ],
 }));
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '25mb' }));
 app.use(express.text({ type: 'text/plain', limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
 
@@ -94,6 +94,7 @@ app.use(async (req, res, next) => {
     req.path === '/api/v1/auth/login' ||
     req.path === '/api/v1/soc/blocklist/active-ips' ||
     req.path.startsWith('/api/v1/soc/blocklist/check/') ||
+    req.path === '/api/v1/soc/file-scan' ||
     req.path === '/api/v1/telemetry/ingest';
 
   if (socEngine.isIpBlocked(clientIp) && !isSuperAdminSession && !isBlocklistSyncEndpoint) {

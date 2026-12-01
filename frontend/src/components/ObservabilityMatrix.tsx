@@ -29,6 +29,7 @@ export type SocTabKey =
   | 'simulator'
   | 'beef-set'
   | 'zero-trust-deception'
+  | 'upload-scanner'
   | 'traffic'
   | 'scanner'
   | 'zeek'

@@ -11,6 +11,7 @@ import { ReportExporter } from './components/ReportExporter';
 import { AttackSimulator } from './components/AttackSimulator';
 import { BrowserPhishingDefense } from './components/BrowserPhishingDefense';
 import { ZeroTrustDeceptionSuite } from './components/ZeroTrustDeceptionSuite';
+import { FileUploadMalwareGuard } from './components/FileUploadMalwareGuard';
 import { TrafficMonitor } from './components/TrafficMonitor';
 import { SurfaceScanner } from './components/SurfaceScanner';
 import { ZeekNetworkMonitor } from './components/ZeekNetworkMonitor';
@@ -30,7 +31,7 @@ import {
   AdvisorResponse,
   AuthSessionUser,
 } from './types/dashboard';
-import { Globe, Activity, Sparkles, FileText, Flame, Users, ShieldCheck, ShieldAlert, Radar, Network, Bug, Crosshair } from 'lucide-react';
+import { Globe, Activity, Sparkles, FileText, Flame, Users, ShieldCheck, ShieldAlert, Radar, Network, Bug, Crosshair, FileCheck2 } from 'lucide-react';
 
 export const App: React.FC = () => {
   const [selectedSystem, setSelectedSystem] = useState<string>('');
@@ -41,7 +42,7 @@ export const App: React.FC = () => {
     } catch {}
     return 'home';
   });
-  const [activeSocTab, setActiveSocTab] = useState<'soc' | 'threats' | 'observability' | 'advisor' | 'reports' | 'simulator' | 'beef-set' | 'zero-trust-deception' | 'traffic' | 'scanner' | 'zeek' | 'connect'>('soc');
+  const [activeSocTab, setActiveSocTab] = useState<'soc' | 'threats' | 'observability' | 'advisor' | 'reports' | 'simulator' | 'beef-set' | 'zero-trust-deception' | 'upload-scanner' | 'traffic' | 'scanner' | 'zeek' | 'connect'>('soc');
   
   // Auth state
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(authStorage.getUser());
@@ -442,6 +443,18 @@ export const App: React.FC = () => {
                 </button>
 
                 <button
+                  onClick={() => setActiveSocTab('upload-scanner')}
+                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition border ${
+                    activeSocTab === 'upload-scanner'
+                      ? 'bg-blue-600 hover:bg-blue-500 text-white border-blue-500/40 shadow-sm'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border-slate-700'
+                  }`}
+                >
+                  <FileCheck2 className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Upload Malware Guard</span>
+                </button>
+
+                <button
                   onClick={() => setActiveSocTab('traffic')}
                   className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition border ${
                     activeSocTab === 'traffic'
@@ -566,6 +579,15 @@ export const App: React.FC = () => {
                 <ZeroTrustDeceptionSuite
                   selectedSystem={selectedSystem}
                   onDrillExecuted={fetchData}
+                />
+              </div>
+            )}
+
+            {activeSocTab === 'upload-scanner' && (
+              <div className="space-y-6">
+                <FileUploadMalwareGuard
+                  selectedSystem={selectedSystem}
+                  onScanCompleted={fetchData}
                 />
               </div>
             )}
