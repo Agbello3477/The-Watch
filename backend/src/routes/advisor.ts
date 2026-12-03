@@ -1,8 +1,10 @@
 import { Router, Request, Response } from 'express';
 import { advisorService } from '../advisor/advisor-service';
 import { db } from '../db/database';
+import { authenticateUser } from '../middleware/user-auth';
 
 export const advisorRouter = Router();
+advisorRouter.use(authenticateUser);
 
 /**
  * Returns self-healing diagnostics and remediation blueprints

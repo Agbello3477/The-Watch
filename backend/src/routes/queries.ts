@@ -1,7 +1,9 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../db/database';
+import { authenticateUser } from '../middleware/user-auth';
 
 export const queriesRouter = Router();
+queriesRouter.use(authenticateUser);
 
 /**
  * Returns database query metrics and slow query analysis (>200ms)

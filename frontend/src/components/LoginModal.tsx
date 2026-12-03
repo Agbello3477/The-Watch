@@ -26,6 +26,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
+  const [requires2FA, setRequires2FA] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -45,10 +47,20 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     setErrorCode(null);
 
     try {
-      const response = await api.login({ email: email.trim(), password });
+      const response = await api.login({
+        email: email.trim(),
+        password,
+        totpCode: requires2FA && totpCode.trim() ? totpCode.trim() : undefined,
+      });
       if (response.success && response.user) {
+        setRequires2FA(false);
+        setTotpCode('');
         onLoginSuccess(response.user);
         onClose();
+      } else if (response.requires2FA) {
+        setRequires2FA(true);
+        setErrorMessage(response.error || 'Enter the 6-digit code from your Authenticator app.');
+        setErrorCode(response.code || 'MFA_REQUIRED');
       } else {
         setErrorMessage(response.error || 'Authentication failed. Please verify your credentials.');
         setErrorCode(response.code || null);
@@ -160,6 +172,29 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               </button>
             </div>
           </div>
+
+          {requires2FA && (
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-emerald-400">
+                Two-Factor Authenticator Code (6 Digits)
+              </label>
+              <div className="relative">
+                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-emerald-400">
+                  <KeyRound className="w-4 h-4" />
+                </div>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  required
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="123456"
+                  className="w-full pl-9 pr-3 py-2.5 bg-slate-950 border border-emerald-500/50 rounded-xl text-sm tracking-widest text-slate-100 placeholder-slate-500 focus:outline-none focus:border-emerald-400 font-mono transition"
+                />
+              </div>
+            </div>
+          )}
 
           {/* Security Features Info Box */}
           <div className="p-3 rounded-xl bg-slate-950 border border-slate-700 text-[10px] text-slate-400 space-y-1 font-mono">

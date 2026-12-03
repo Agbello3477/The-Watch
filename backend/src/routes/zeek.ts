@@ -1,8 +1,17 @@
 import { Router, Request, Response } from 'express';
 import { zeekEngine } from '../zeek/zeek-engine';
 import { getWATFormattedDate } from '../db/database';
+import { authenticateUser, authenticateTenantOrUser } from '../middleware/user-auth';
 
 export const zeekRouter = Router();
+
+// Protect all Zeek NSM read endpoints with authenticated SOC session, and ingest with Tenant Key or SOC JWT
+zeekRouter.use((req, res, next) => {
+  if (req.method === 'POST' && req.path === '/ingest') {
+    return authenticateTenantOrUser(req as any, res, next);
+  }
+  return authenticateUser(req as any, res, next);
+});
 
 /**
  * GET /api/soc/zeek/connections

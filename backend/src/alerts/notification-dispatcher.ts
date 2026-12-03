@@ -184,7 +184,7 @@ export class NotificationDispatcher {
    * Dispatches immediate failover alert when system enters sleep mode, shuts down, or operator requests mobile reroute
    */
   public async dispatchFailoverAlert(options: {
-    reason: 'SYSTEM_SLEEP_MODE' | 'SYSTEM_SHUTDOWN' | 'OPERATOR_UNREACHABLE' | 'MANUAL_MOBILE_REROUTE';
+    reason: 'SYSTEM_SLEEP_MODE' | 'SYSTEM_SHUTDOWN' | 'OPERATOR_UNREACHABLE' | 'MANUAL_MOBILE_REROUTE' | 'MANUAL_OPERATOR_DELIVERY_TEST';
     systemId?: string;
     incident?: Partial<ThreatIncident>;
     customMessage?: string;

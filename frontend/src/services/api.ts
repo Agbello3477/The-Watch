@@ -68,7 +68,7 @@ function getAuthHeaders(): HeadersInit {
 
 export const api = {
   // ================= AUTHENTICATION =================
-  async login(credentials: { email: string; password: string }): Promise<LoginResponse> {
+  async login(credentials: { email: string; password: string; totpCode?: string }): Promise<LoginResponse> {
     const res = await fetch(`${API_BASE}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -81,6 +81,56 @@ export const api = {
       authStorage.setUser(data.user);
     }
     return data;
+  },
+
+  async changePassword(currentPassword: string, newPassword: string): Promise<{ success: boolean; message?: string; error?: string }> {
+    const res = await fetch(`${API_BASE}/auth/change-password`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    return res.json();
+  },
+
+  async get2faStatus(): Promise<{ enabled: boolean; email: string }> {
+    const res = await fetch(`${API_BASE}/auth/2fa/status`, {
+      headers: getAuthHeaders(),
+    });
+    return res.json();
+  },
+
+  async setup2fa(): Promise<{ success: boolean; secret?: string; otpAuthUri?: string; error?: string }> {
+    const res = await fetch(`${API_BASE}/auth/2fa/setup`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    });
+    return res.json();
+  },
+
+  async enable2fa(code: string): Promise<{ success: boolean; message?: string; error?: string }> {
+    const res = await fetch(`${API_BASE}/auth/2fa/enable`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ code }),
+    });
+    return res.json();
+  },
+
+  async disable2fa(password: string): Promise<{ success: boolean; message?: string; error?: string }> {
+    const res = await fetch(`${API_BASE}/auth/2fa/disable`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ password }),
+    });
+    return res.json();
+  },
+
+  async sendTestAlertDelivery(): Promise<{ success: boolean; dispatch?: any; timestampWat?: string }> {
+    const res = await fetch(`${API_BASE}/soc/alerts/test-delivery`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    });
+    return res.json();
   },
 
   async getMe(): Promise<{ user?: AuthSessionUser; sessionValid: boolean }> {

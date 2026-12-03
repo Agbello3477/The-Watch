@@ -1,8 +1,10 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../db/database';
 import { socEngine } from '../soc/soc-engine';
+import { authenticateUser } from '../middleware/user-auth';
 
 export const incidentsRouter = Router();
+incidentsRouter.use(authenticateUser);
 
 /**
  * List historical threat incidents & failures

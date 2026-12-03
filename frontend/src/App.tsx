@@ -17,6 +17,7 @@ import { SurfaceScanner } from './components/SurfaceScanner';
 import { ZeekNetworkMonitor } from './components/ZeekNetworkMonitor';
 import { LandingHome } from './components/LandingHome';
 import { LoginModal } from './components/LoginModal';
+import { AccountSecurityModal } from './components/AccountSecurityModal';
 import { UserManagement } from './components/UserManagement';
 import { ConnectionPanel } from './components/ConnectionPanel';
 import { SocCommandCenter } from './components/SocCommandCenter';
@@ -47,6 +48,7 @@ export const App: React.FC = () => {
   // Auth state
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(authStorage.getUser());
   const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(false);
+  const [isSecurityModalOpen, setIsSecurityModalOpen] = useState<boolean>(false);
 
   // Telemetry data states
   const [overview, setOverview] = useState<SystemOverview | null>(null);
@@ -172,7 +174,7 @@ export const App: React.FC = () => {
   }, [currentUser]);
 
   const fetchData = useCallback(async () => {
-    if (currentView === 'home') return; // Don't aggressively poll when on home view
+    if (currentView === 'home' || !currentUser || !authStorage.getToken()) return; // Require authenticated session
     setIsRefreshing(true);
     try {
       const [
@@ -202,18 +204,18 @@ export const App: React.FC = () => {
     } finally {
       setIsRefreshing(false);
     }
-  }, [selectedSystem, currentView]);
+  }, [selectedSystem, currentView, currentUser]);
 
   useEffect(() => {
-    if (currentView !== 'home') {
+    if (currentView !== 'home' && currentUser) {
       fetchData();
     }
 
-    if (autoRefreshInterval > 0 && currentView !== 'home') {
+    if (autoRefreshInterval > 0 && currentView !== 'home' && currentUser) {
       const timer = setInterval(fetchData, autoRefreshInterval);
       return () => clearInterval(timer);
     }
-  }, [fetchData, autoRefreshInterval, currentView]);
+  }, [fetchData, autoRefreshInterval, currentView, currentUser]);
 
   const handleUpdateIncidentStatus = async (id: string, status: 'ACKNOWLEDGED' | 'RESOLVED') => {
     // 1. Immediate optimistic UI update
@@ -292,12 +294,24 @@ export const App: React.FC = () => {
 
   return (
     <>
-      {currentView === 'home' ? (
+      {currentView === 'home' || !currentUser ? (
         <LandingHome
           currentUser={currentUser}
           onOpenLogin={() => setIsLoginModalOpen(true)}
-          onEnterDashboard={() => setCurrentView('dashboard')}
-          onOpenUserManagement={() => setCurrentView('users')}
+          onEnterDashboard={() => {
+            if (!currentUser) {
+              setIsLoginModalOpen(true);
+            } else {
+              setCurrentView('dashboard');
+            }
+          }}
+          onOpenUserManagement={() => {
+            if (!currentUser) {
+              setIsLoginModalOpen(true);
+            } else {
+              setCurrentView('users');
+            }
+          }}
         />
       ) : (
         <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-black">
@@ -315,6 +329,7 @@ export const App: React.FC = () => {
             activeTab={currentView === 'users' ? 'users' : 'overview'}
             onTabChange={handleTabChangeFromHeader}
             onOpenLogin={() => setIsLoginModalOpen(true)}
+            onOpenAccountSecurity={() => setIsSecurityModalOpen(true)}
             onLogout={handleLogout}
             onGoHome={() => setCurrentView('home')}
             sessionTimeRemaining={sessionTimeRemaining}
@@ -641,8 +656,9 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Real-time Threat Alert Floating HUD Prompt (Mounted persistently across all screens & tabs) */}
+      {/* Real-time Threat Alert Floating HUD Prompt (Mounted persistently across all screens & tabs when authenticated) */}
       <RealtimeThreatAlertPrompt
+        isAuthenticated={Boolean(currentUser)}
         onViewWarRoom={handleViewThreatInWarRoom}
         onAlarmTriggered={handleAutoNavigateOnAlarm}
         onAlertNeutralized={() => fetchData()}
@@ -654,6 +670,20 @@ export const App: React.FC = () => {
         onClose={() => setIsLoginModalOpen(false)}
         onLoginSuccess={handleLoginSuccess}
       />
+
+      {/* Operator Account Security Modal (Change Password, TOTP 2FA & Test Alert Delivery) */}
+      {currentUser && (
+        <AccountSecurityModal
+          isOpen={isSecurityModalOpen}
+          onClose={() => setIsSecurityModalOpen(false)}
+          currentUser={currentUser}
+          onPasswordChanged={() => {
+            setIsSecurityModalOpen(false);
+            handleLogout();
+            setIsLoginModalOpen(true);
+          }}
+        />
+      )}
 
       {/* 3-Minute Session Inactivity Timeout Notification Modal */}
       {sessionTimeoutNotice && (

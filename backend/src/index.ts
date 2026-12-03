@@ -30,6 +30,8 @@ import { geoIPService } from './threat/geoip-service';
 import { realtimeAlertHub } from './alerts/realtime-alert-hub';
 import { notificationDispatcher } from './alerts/notification-dispatcher';
 import { socEngine } from './soc/soc-engine';
+import { zeroTrustDeceptionEngine } from './soc/zero-trust-deception-engine';
+import { fileMalwareScanner } from './threat/file-malware-scanner';
 import { authService } from './auth/auth-service';
 import { getWATFormattedDate } from './db/database';
 
@@ -65,6 +67,37 @@ app.use(cors({
 app.use(express.json({ limit: '25mb' }));
 app.use(express.text({ type: 'text/plain', limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
+
+// Sliding-Window API Rate Limiter for Public Auth & CSP Endpoints (prevents high-speed brute-force & alarm floods)
+const rateLimitBuckets: Map<string, number[]> = new Map();
+app.use((req, res, next) => {
+  if (process.env.NODE_ENV === 'test') return next();
+  const isLogin = req.method === 'POST' && req.path === '/api/v1/auth/login';
+  const isCsp = req.method === 'POST' && req.path === '/api/v1/soc/csp-report';
+  if (!isLogin && !isCsp) return next();
+
+  const clientIp = ((req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1')
+    .split(',')[0]
+    .trim();
+  const bucketKey = `${isLogin ? 'login' : 'csp'}:${clientIp}`;
+  const maxRequests = isLogin ? 12 : 30;
+  const windowMs = 60 * 1000;
+  const now = Date.now();
+
+  const timestamps = (rateLimitBuckets.get(bucketKey) || []).filter((t) => now - t < windowMs);
+  if (timestamps.length >= maxRequests) {
+    res.setHeader('Retry-After', '60');
+    res.status(429).json({
+      error: 'RATE_LIMITED',
+      code: 'RATE_LIMITED',
+      message: 'Too many requests from this IP address. Please wait 60 seconds before trying again.',
+    });
+    return;
+  }
+  timestamps.push(now);
+  rateLimitBuckets.set(bucketKey, timestamps);
+  next();
+});
 
 // Active Self-Defense WAF & Permanent Cross-System IP Blocklist Enforcement Middleware
 app.use(async (req, res, next) => {
@@ -457,6 +490,8 @@ async function seedInitialIncidents() {
 export async function bootstrap(customPort?: number, customUdpPort?: number) {
   await db.initialize();
   await socEngine.syncFromDatabase();
+  await fileMalwareScanner.syncFromDatabase();
+  await zeroTrustDeceptionEngine.syncFromDatabase();
   await redis.initialize();
 
   const port = customPort || parseInt(process.env.PORT || '', 10) || CONFIG.PORT;

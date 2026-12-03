@@ -672,8 +672,14 @@ export class SocEngine {
       for (const entry of this.blocklist.values()) {
         await db.saveBlockedIp(entry);
       }
+
+      // Hydrate persisted Tier-1/2/3 SOC Cases from PostgreSQL
+      const persistedCases = await db.getPersistedSocCases(100);
+      for (const c of persistedCases) {
+        if (c?.id) this.cases.set(c.id, c);
+      }
     } catch (err) {
-      console.warn('[SOC Engine] Blocklist DB sync skipped:', (err as Error)?.message);
+      console.warn('[SOC Engine] Blocklist/Cases DB sync skipped:', (err as Error)?.message);
     }
   }
 
@@ -813,6 +819,7 @@ export class SocEngine {
       createdAtWat: getWATFormattedDate(),
     };
     socCase.notes.push(note);
+    db.upsertSocCase(socCase).catch(() => {});
     return note;
   }
 
@@ -826,6 +833,7 @@ export class SocEngine {
         socCase.timeToResolveMin = 22;
       }
     }
+    db.upsertSocCase(socCase).catch(() => {});
     return socCase;
   }
 
@@ -834,6 +842,7 @@ export class SocEngine {
     if (!socCase) return null;
     socCase.assignedAnalyst = analyst;
     if (tier) socCase.tier = tier;
+    db.upsertSocCase(socCase).catch(() => {});
     return socCase;
   }
 
@@ -888,6 +897,7 @@ export class SocEngine {
     };
 
     this.cases.set(id, newCase);
+    db.upsertSocCase(newCase).catch(() => {});
     return newCase;
   }
 

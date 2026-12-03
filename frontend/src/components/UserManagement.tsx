@@ -25,7 +25,7 @@ import {
   Search,
   Filter
 } from 'lucide-react';
-import { api } from '../services/api';
+import { api, authStorage } from '../services/api';
 import { User, UserAuditLog, AuthSessionUser } from '../types/dashboard';
 
 interface UserManagementProps {
@@ -84,7 +84,11 @@ export const UserManagement: React.FC<UserManagementProps> = ({ currentUser }) =
     let eventSource: EventSource | null = null;
 
     try {
-      eventSource = new EventSource(`${API_BASE}/threats/stream`);
+      const token = authStorage.getToken();
+      if (token) {
+        eventSource = new EventSource(`${API_BASE}/threats/stream?token=${encodeURIComponent(token)}`);
+      }
+      if (eventSource) {
       eventSource.onopen = () => setLiveStreamConnected(true);
       eventSource.addEventListener('user-audit', (e: MessageEvent) => {
         try {
@@ -100,6 +104,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({ currentUser }) =
         }
       });
       eventSource.onerror = () => setLiveStreamConnected(false);
+      }
     } catch (e) {
       console.warn('[UserAudit] SSE connection error:', e);
     }

@@ -3,8 +3,10 @@ import { db, getWATFormattedDate } from '../db/database.js';
 import { heuristicEngine } from '../threat/heuristic-engine.js';
 import { socEngine } from '../soc/soc-engine.js';
 import { ingestQueue } from '../ingest/ingest-queue.js';
+import { authenticateUser } from '../middleware/user-auth.js';
 
 export const trafficRouter = Router();
+trafficRouter.use(authenticateUser);
 
 function classifyPacket(log: any, index: number, total: number) {
   let parsedMeta: any = {};

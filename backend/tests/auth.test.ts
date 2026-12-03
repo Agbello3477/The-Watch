@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { authService } from '../src/auth/auth-service';
+import { generateTotpCode } from '../src/auth/totp';
 import { db } from '../src/db/database';
 
 describe('Authentication & Security Service Tests', () => {
@@ -113,5 +114,154 @@ describe('Authentication & Security Service Tests', () => {
     const tamperedToken = token.slice(0, -5) + 'xxxxx';
     const tamperedPayload = authService.verifyToken(tamperedToken);
     expect(tamperedPayload).toBeNull();
+  });
+
+  it('should revoke JWT server-side immediately on logout and reject subsequent verification', () => {
+    const token = authService.generateToken({
+      id: 'usr_revoke_1',
+      email: 'revoke-test@masha-tech.com',
+      fullName: 'Revoke Test',
+      role: 'SECURITY_ANALYST',
+      status: 'ACTIVE',
+      allowedSystems: 'ALL',
+    });
+
+    expect(authService.verifyToken(token)).not.toBeNull();
+    authService.revokeToken(token);
+    expect(authService.verifyToken(token)).toBeNull();
+  });
+
+  it('should rotate password via changePassword and revoke all previous tokens', async () => {
+    const email = `rotate-${Date.now()}@masha-tech.com`;
+    const created = await authService.createUser({
+      email,
+      fullName: 'Rotate User',
+      password: 'OldPassword@123',
+      role: 'SECURITY_ANALYST',
+      organization: 'MaSha Tech Innovations',
+    });
+
+    const loginBefore = await authService.login({
+      email,
+      password: 'OldPassword@123',
+      ipAddress: '127.0.0.1',
+      userAgent: 'Vitest',
+    });
+    expect(loginBefore.success).toBe(true);
+    expect(loginBefore.token).toBeDefined();
+
+    // Wrong current password should fail
+    const badChange = await authService.changePassword(
+      created.id,
+      'WrongPassword@123',
+      'NewStrongPassword@456'
+    );
+    expect(badChange.success).toBe(false);
+
+    // Valid password rotation should succeed and invalidate old JWT
+    const goodChange = await authService.changePassword(
+      created.id,
+      'OldPassword@123',
+      'NewStrongPassword@456'
+    );
+    expect(goodChange.success).toBe(true);
+    expect(authService.verifyToken(loginBefore.token!)).toBeNull();
+
+    // New password authenticates cleanly and issues a valid fresh JWT
+    const loginAfter = await authService.login({
+      email,
+      password: 'NewStrongPassword@456',
+      ipAddress: '127.0.0.1',
+      userAgent: 'Vitest',
+    });
+    expect(loginAfter.success).toBe(true);
+    expect(authService.verifyToken(loginAfter.token!)).not.toBeNull();
+  });
+
+  it('should enforce RFC 6238 TOTP 2FA enrollment, login verification, and disablement', async () => {
+    const email = `totp-${Date.now()}@masha-tech.com`;
+    const created = await authService.createUser({
+      email,
+      fullName: '2FA Operator',
+      password: 'MfaPassword@123',
+      role: 'SUPER_ADMIN',
+      organization: 'MaSha Tech Innovations',
+    });
+
+    const setup = await authService.setupTotp(created.id);
+    expect(setup.success).toBe(true);
+    expect(setup.secret).toBeDefined();
+    expect(setup.otpAuthUri).toContain('otpauth://totp/');
+
+    const validCode = generateTotpCode(setup.secret!);
+    const enabled = await authService.enableTotp(created.id, validCode);
+    expect(enabled.success).toBe(true);
+
+    // Login without 2FA code should require MFA
+    const missingCodeLogin = await authService.login({
+      email,
+      password: 'MfaPassword@123',
+      ipAddress: '127.0.0.1',
+      userAgent: 'Vitest',
+    });
+    expect(missingCodeLogin.success).toBe(false);
+    expect(missingCodeLogin.code).toBe('MFA_REQUIRED');
+
+    // Login with wrong 2FA code should be rejected
+    const wrongCodeLogin = await authService.login({
+      email,
+      password: 'MfaPassword@123',
+      totpCode: '000000',
+      ipAddress: '127.0.0.1',
+      userAgent: 'Vitest',
+    });
+    expect(wrongCodeLogin.success).toBe(false);
+    expect(wrongCodeLogin.code).toBe('INVALID_MFA_CODE');
+
+    // Login with valid 2FA code should succeed
+    const goodCodeLogin = await authService.login({
+      email,
+      password: 'MfaPassword@123',
+      totpCode: generateTotpCode(setup.secret!),
+      ipAddress: '127.0.0.1',
+      userAgent: 'Vitest',
+    });
+    expect(goodCodeLogin.success).toBe(true);
+    expect(goodCodeLogin.token).toBeDefined();
+
+    // Disabling 2FA should allow password-only login again
+    const disabled = await authService.disableTotp(created.id, 'MfaPassword@123');
+    expect(disabled.success).toBe(true);
+
+    const postDisableLogin = await authService.login({
+      email,
+      password: 'MfaPassword@123',
+      ipAddress: '127.0.0.1',
+      userAgent: 'Vitest',
+    });
+    expect(postDisableLogin.success).toBe(true);
+  });
+
+  it('should detect live impossible-travel geo-velocity anomaly across distant IPs', async () => {
+    const userId = `usr-travel-${Date.now()}`;
+    // First seen in Abuja, Nigeria (known GeoIP mapping in offline/test cache or fallback)
+    const firstCheck = await authService.checkLiveImpossibleTravel({
+      userId,
+      email: 'travel@masha-tech.com',
+      role: 'SOC_ANALYST',
+      ipAddress: '197.210.64.1', // Nigeria
+    });
+    expect(firstCheck.anomaly).toBe(false);
+
+    // Seconds later seen in Moscow, Russia (known mock GeoIP IP 194.26.29.112 -> >5,000 km away)
+    const secondCheck = await authService.checkLiveImpossibleTravel({
+      userId,
+      email: 'travel@masha-tech.com',
+      role: 'SOC_ANALYST',
+      ipAddress: '194.26.29.112',
+    });
+    expect(secondCheck.anomaly).toBe(true);
+    expect((secondCheck.distanceKm || 0)).toBeGreaterThan(1500);
+    expect((secondCheck.velocityKmh || 0)).toBeGreaterThan(1000);
   });
 });

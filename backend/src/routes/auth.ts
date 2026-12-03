@@ -10,10 +10,10 @@ export const authRouter = Router();
 
 /**
  * Enterprise Secure Login
- * Rate limited, brute-force protected, audited in WAT
+ * Rate limited, brute-force protected, optional TOTP 2FA, audited in WAT
  */
 authRouter.post('/login', async (req: Request, res: Response) => {
-  const { email, password } = req.body;
+  const { email, password, totpCode } = req.body;
   const ipAddress = (req.headers['x-forwarded-for'] as string || req.socket.remoteAddress || '127.0.0.1').split(',')[0].trim();
   const userAgent = req.headers['user-agent'] || 'Unknown Client';
 
@@ -30,11 +30,14 @@ authRouter.post('/login', async (req: Request, res: Response) => {
     password,
     ipAddress,
     userAgent,
+    totpCode: totpCode ? String(totpCode) : undefined,
   });
 
   if (!result.success) {
     const statusCode =
-      result.code === 'ACCOUNT_LOCKED'
+      result.code === 'MFA_REQUIRED'
+        ? 200
+        : result.code === 'ACCOUNT_LOCKED'
         ? 423
         : result.code === 'ACCOUNT_SUSPENDED' || result.code === 'IP_QUARANTINED'
         ? 403
@@ -71,10 +74,14 @@ authRouter.get('/me', authenticateUser, (req: AuthenticatedUserRequest, res: Res
 });
 
 /**
- * Secure Logout & Audit Log
+ * Secure Logout: Immediately revokes JWT server-side (jti blacklist) & logs WAT audit event
  */
 authRouter.post('/logout', authenticateUser, async (req: AuthenticatedUserRequest, res: Response) => {
   const user = req.user!;
+  if (req.authToken) {
+    authService.revokeToken(req.authToken);
+  }
+
   const ipAddress = (req.headers['x-forwarded-for'] as string || req.socket.remoteAddress || '127.0.0.1').split(',')[0].trim();
   const geo = await geoIPService.resolve(ipAddress);
   const location = `${geo.city}, ${geo.country}${geo.asn ? ` (${geo.asn})` : ''}`;
@@ -92,7 +99,7 @@ authRouter.post('/logout', authenticateUser, async (req: AuthenticatedUserReques
     geo_country: geo.country,
     user_agent: req.headers['user-agent'],
     status: 'SUCCESS',
-    details: `User signed out of session from ${location}`,
+    details: `User signed out and JWT token was revoked server-side from ${location}`,
     created_at_wat: getWATFormattedDate(),
   };
 
@@ -101,6 +108,76 @@ authRouter.post('/logout', authenticateUser, async (req: AuthenticatedUserReques
 
   res.json({
     success: true,
-    message: 'Session successfully terminated.',
+    tokenRevoked: true,
+    message: 'Session successfully terminated and JWT token revoked.',
   });
+});
+
+/**
+ * Self-Service Password Change (invalidates all previous tokens)
+ */
+authRouter.post('/change-password', authenticateUser, async (req: AuthenticatedUserRequest, res: Response) => {
+  const user = req.user!;
+  const { currentPassword, newPassword } = req.body || {};
+
+  if (!currentPassword || !newPassword) {
+    res.status(400).json({ success: false, error: 'Current password and new password are required.' });
+    return;
+  }
+
+  const result = await authService.changePassword(user.id, String(currentPassword), String(newPassword));
+  if (!result.success) {
+    res.status(400).json(result);
+    return;
+  }
+
+  res.json(result);
+});
+
+/**
+ * TOTP 2FA (Google / Microsoft Authenticator) Management
+ */
+authRouter.get('/2fa/status', authenticateUser, async (req: AuthenticatedUserRequest, res: Response) => {
+  const user = await db.getUserById(req.user!.id);
+  res.json({
+    enabled: Boolean(user?.totp_enabled),
+    email: req.user!.email,
+  });
+});
+
+authRouter.post('/2fa/setup', authenticateUser, async (req: AuthenticatedUserRequest, res: Response) => {
+  const result = await authService.setupTotp(req.user!.id);
+  if (!result.success) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json(result);
+});
+
+authRouter.post('/2fa/enable', authenticateUser, async (req: AuthenticatedUserRequest, res: Response) => {
+  const { code } = req.body || {};
+  if (!code) {
+    res.status(400).json({ success: false, error: '6-digit Authenticator code is required.' });
+    return;
+  }
+  const result = await authService.enableTotp(req.user!.id, String(code));
+  if (!result.success) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json(result);
+});
+
+authRouter.post('/2fa/disable', authenticateUser, async (req: AuthenticatedUserRequest, res: Response) => {
+  const { password } = req.body || {};
+  if (!password) {
+    res.status(400).json({ success: false, error: 'Password confirmation is required to disable 2FA.' });
+    return;
+  }
+  const result = await authService.disableTotp(req.user!.id, String(password));
+  if (!result.success) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json(result);
 });

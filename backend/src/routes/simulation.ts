@@ -2,8 +2,10 @@ import { Router, Request, Response } from 'express';
 import { ingestQueue } from '../ingest/ingest-queue';
 import { db } from '../db/database';
 import { heartbeatEngine } from '../prober/heartbeat-engine';
+import { authenticateUser } from '../middleware/user-auth';
 
 export const simulationRouter = Router();
+simulationRouter.use(authenticateUser);
 
 /**
  * Trigger simulated attacks and infrastructure failures for live testing

@@ -1,8 +1,10 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../db/database';
 import { heartbeatEngine } from '../prober/heartbeat-engine';
+import { authenticateUser } from '../middleware/user-auth';
 
 export const probesRouter = Router();
+probesRouter.use(authenticateUser);
 
 /**
  * List all synthetic probes with uptime and latency metrics

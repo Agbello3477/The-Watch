@@ -4,8 +4,10 @@ import { authService } from '../auth/auth-service';
 import { db, UserAuditLog, getWATFormattedDate } from '../db/database';
 import { geoIPService } from '../threat/geoip-service';
 import { realtimeAlertHub } from '../alerts/realtime-alert-hub';
+import { authenticateUser } from '../middleware/user-auth';
 
 export const reportsRouter = Router();
+reportsRouter.use(authenticateUser);
 
 async function logDownloadEvent(req: Request, fileType: 'PDF' | 'CSV', scope: string) {
   try {

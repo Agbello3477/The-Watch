@@ -1,7 +1,9 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../db/database';
+import { authenticateUser } from '../middleware/user-auth';
 
 export const overviewRouter = Router();
+overviewRouter.use(authenticateUser);
 
 /**
  * Platform health score, reliability index & real-time metrics

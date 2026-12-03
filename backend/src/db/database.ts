@@ -17,6 +17,8 @@ export interface User {
   locked_until?: string | null;
   last_login_at?: string | null;
   last_login_ip?: string | null;
+  totp_secret?: string | null;
+  totp_enabled?: boolean;
   created_by?: string;
   created_at?: string;
 }
@@ -208,8 +210,12 @@ class DatabaseManager {
           const sql = fs.readFileSync(schemaPath, 'utf-8');
           await client.query(sql);
         }
-        // Auto-migrate audit log columns & permanent IP blocklist table if not present
+        // Auto-migrate audit log columns, MFA columns, IP blocklist, upload scans, SOC cases & deception tables
         await client.query(`
+          ALTER TABLE IF EXISTS users
+          ADD COLUMN IF NOT EXISTS totp_secret VARCHAR(128),
+          ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN DEFAULT FALSE;
+
           ALTER TABLE IF EXISTS user_audit_logs 
           ADD COLUMN IF NOT EXISTS system_id VARCHAR(64) DEFAULT 'NOUN-HRMS',
           ADD COLUMN IF NOT EXISTS full_name VARCHAR(255),
@@ -234,6 +240,41 @@ class DatabaseManager {
             created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
           );
 
+          CREATE TABLE IF NOT EXISTS file_upload_scans (
+            scan_id VARCHAR(64) PRIMARY KEY,
+            allowed BOOLEAN NOT NULL,
+            verdict VARCHAR(32) NOT NULL,
+            risk_score INTEGER NOT NULL DEFAULT 0,
+            system_id VARCHAR(64) NOT NULL,
+            file_name VARCHAR(512) NOT NULL,
+            mime_type VARCHAR(128) NOT NULL,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            sha256 VARCHAR(128) NOT NULL,
+            md5 VARCHAR(64) NOT NULL,
+            uploader_email VARCHAR(255) NOT NULL,
+            uploader_name VARCHAR(255) NOT NULL,
+            uploader_role VARCHAR(64) NOT NULL,
+            client_ip VARCHAR(64) NOT NULL,
+            target_endpoint VARCHAR(512) NOT NULL,
+            scan_duration_ms INTEGER NOT NULL DEFAULT 1,
+            findings_json TEXT,
+            scanned_at_wat VARCHAR(64) NOT NULL,
+            scanned_at_iso TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+          );
+
+          CREATE TABLE IF NOT EXISTS soc_cases (
+            id VARCHAR(64) PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+          );
+
+          CREATE TABLE IF NOT EXISTS zero_trust_deception_events (
+            id VARCHAR(64) PRIMARY KEY,
+            event_type VARCHAR(64) NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+          );
+
           DELETE FROM threat_incidents WHERE captured_payload LIKE 'Clicked <%';
           DELETE FROM soc_ip_blocklist WHERE blocked_by = 'The Watch Self-Defense WAF';
         `).catch(() => {});
@@ -251,9 +292,9 @@ class DatabaseManager {
   }
 
   private async seedDefaults(): Promise<void> {
-    // 1. Seed Default Super Admin
-    const superAdminEmail = 'abdulgaffarbello3477@gmail.com';
-    const { hash, salt } = hashPassword('Agbello@3477');
+    // 1. Seed Default Super Admin (reads credentials from environment variables first)
+    const superAdminEmail = CONFIG.SUPER_ADMIN_EMAIL.toLowerCase().trim();
+    const { hash, salt } = hashPassword(CONFIG.SUPER_ADMIN_INITIAL_PASSWORD);
 
     const superAdminUser: User = {
       id: 'usr-superadmin-001',
@@ -297,7 +338,7 @@ class DatabaseManager {
 
     // 2. Seed Default Institutional Operators
     const analystEmail = 'analyst.soc@noun.edu.ng';
-    const { hash: aHash, salt: aSalt } = hashPassword('Analyst@2026');
+    const { hash: aHash, salt: aSalt } = hashPassword(CONFIG.ANALYST_INITIAL_PASSWORD);
     this.memoryStore.users.set(analystEmail, {
       id: 'usr-analyst-002',
       email: analystEmail,
@@ -684,6 +725,48 @@ class DatabaseManager {
       user.failed_login_attempts = (user.failed_login_attempts || 0) + 1;
       if (lockUntil) user.locked_until = lockUntil;
     }
+  }
+
+  public async updateUserPassword(id: string, passwordHash: string, salt: string): Promise<boolean> {
+    if (this.isPostgresConnected && this.pgPool) {
+      try {
+        await this.pgPool.query(
+          'UPDATE users SET password_hash = $1, salt = $2, failed_login_attempts = 0, locked_until = NULL WHERE id = $3',
+          [passwordHash, salt, id]
+        );
+      } catch (e) {}
+    }
+
+    for (const user of this.memoryStore.users.values()) {
+      if (user.id === id) {
+        user.password_hash = passwordHash;
+        user.salt = salt;
+        user.failed_login_attempts = 0;
+        user.locked_until = null;
+        return true;
+      }
+    }
+    return this.isPostgresConnected;
+  }
+
+  public async updateUserTotp(id: string, totpSecret: string | null, totpEnabled: boolean): Promise<boolean> {
+    if (this.isPostgresConnected && this.pgPool) {
+      try {
+        await this.pgPool.query(
+          'UPDATE users SET totp_secret = $1, totp_enabled = $2 WHERE id = $3',
+          [totpSecret, totpEnabled, id]
+        );
+      } catch (e) {}
+    }
+
+    for (const user of this.memoryStore.users.values()) {
+      if (user.id === id) {
+        user.totp_secret = totpSecret;
+        user.totp_enabled = totpEnabled;
+        return true;
+      }
+    }
+    return this.isPostgresConnected;
   }
 
   public async deleteUser(id: string): Promise<boolean> {
@@ -1376,6 +1459,148 @@ class DatabaseManager {
         );
       } catch (e) {}
     }
+  }
+
+  // ===================== PERSISTENT FILE UPLOAD SCANS (POSTGRES) =====================
+  public async saveFileUploadScan(scan: any): Promise<void> {
+    if (this.isPostgresConnected && this.pgPool) {
+      try {
+        await this.pgPool.query(
+          `INSERT INTO file_upload_scans
+           (scan_id, allowed, verdict, risk_score, system_id, file_name, mime_type, size_bytes, sha256, md5, uploader_email, uploader_name, uploader_role, client_ip, target_endpoint, scan_duration_ms, findings_json, scanned_at_wat, scanned_at_iso)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+           ON CONFLICT (scan_id) DO NOTHING`,
+          [
+            String(scan.scanId).slice(0, 64),
+            Boolean(scan.allowed),
+            String(scan.verdict).slice(0, 32),
+            Number(scan.riskScore || 0),
+            String(scan.systemId || 'NOUN-HRMS').slice(0, 64),
+            String(scan.fileName || 'file.bin').slice(0, 512),
+            String(scan.mimeType || 'application/octet-stream').slice(0, 128),
+            Number(scan.sizeBytes || 0),
+            String(scan.sha256 || '').slice(0, 128),
+            String(scan.md5 || '').slice(0, 64),
+            String(scan.uploaderEmail || 'staff@noun.edu.ng').slice(0, 255),
+            String(scan.uploaderName || 'NOUN HRMS Staff').slice(0, 255),
+            String(scan.uploaderRole || 'STAFF').slice(0, 64),
+            String(scan.clientIp || '127.0.0.1').slice(0, 64),
+            String(scan.targetEndpoint || '/api/documents/upload').slice(0, 512),
+            Number(scan.scanDurationMs || 1),
+            JSON.stringify(scan.findings || []),
+            String(scan.scannedAtWat || getWATFormattedDate()).slice(0, 64),
+            scan.scannedAtIso || new Date().toISOString(),
+          ]
+        );
+      } catch (e) {}
+    }
+  }
+
+  public async getPersistedFileUploadScans(limit = 100): Promise<any[]> {
+    if (this.isPostgresConnected && this.pgPool) {
+      try {
+        const res = await this.pgPool.query(
+          `SELECT * FROM file_upload_scans ORDER BY scanned_at_iso DESC LIMIT $1`,
+          [limit]
+        );
+        return res.rows.map((r: any) => ({
+          scanId: r.scan_id,
+          allowed: Boolean(r.allowed),
+          verdict: r.verdict,
+          riskScore: Number(r.risk_score || 0),
+          systemId: r.system_id,
+          fileName: r.file_name,
+          mimeType: r.mime_type,
+          sizeBytes: Number(r.size_bytes || 0),
+          sha256: r.sha256,
+          md5: r.md5,
+          uploaderEmail: r.uploader_email,
+          uploaderName: r.uploader_name,
+          uploaderRole: r.uploader_role,
+          clientIp: r.client_ip,
+          targetEndpoint: r.target_endpoint,
+          scanDurationMs: Number(r.scan_duration_ms || 1),
+          findings: r.findings_json ? JSON.parse(r.findings_json) : [],
+          scannedAtWat: r.scanned_at_wat,
+          scannedAtIso: r.scanned_at_iso,
+        }));
+      } catch (e) {}
+    }
+    return [];
+  }
+
+  // ===================== PERSISTENT SOC CASES & DECEPTION EVENTS (POSTGRES) =====================
+  public async upsertSocCase(socCase: any): Promise<void> {
+    if (this.isPostgresConnected && this.pgPool && socCase?.id) {
+      try {
+        await this.pgPool.query(
+          `INSERT INTO soc_cases (id, payload_json, updated_at)
+           VALUES ($1, $2, CURRENT_TIMESTAMP)
+           ON CONFLICT (id) DO UPDATE SET payload_json = EXCLUDED.payload_json, updated_at = CURRENT_TIMESTAMP`,
+          [String(socCase.id).slice(0, 64), JSON.stringify(socCase)]
+        );
+      } catch (e) {}
+    }
+  }
+
+  public async getPersistedSocCases(limit = 100): Promise<any[]> {
+    if (this.isPostgresConnected && this.pgPool) {
+      try {
+        const res = await this.pgPool.query(
+          `SELECT payload_json FROM soc_cases ORDER BY updated_at DESC LIMIT $1`,
+          [limit]
+        );
+        return res.rows
+          .map((r: any) => {
+            try {
+              return JSON.parse(r.payload_json);
+            } catch {
+              return null;
+            }
+          })
+          .filter(Boolean);
+      } catch (e) {}
+    }
+    return [];
+  }
+
+  public async saveDeceptionEvent(id: string, eventType: string, payload: any): Promise<void> {
+    if (this.isPostgresConnected && this.pgPool) {
+      try {
+        await this.pgPool.query(
+          `INSERT INTO zero_trust_deception_events (id, event_type, payload_json, created_at)
+           VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+           ON CONFLICT (id) DO NOTHING`,
+          [String(id).slice(0, 64), String(eventType).slice(0, 64), JSON.stringify(payload)]
+        );
+      } catch (e) {}
+    }
+  }
+
+  public async getPersistedDeceptionEvents(eventType?: string, limit = 50): Promise<any[]> {
+    if (this.isPostgresConnected && this.pgPool) {
+      try {
+        const res = eventType
+          ? await this.pgPool.query(
+              `SELECT payload_json FROM zero_trust_deception_events WHERE event_type = $1 ORDER BY created_at DESC LIMIT $2`,
+              [eventType, limit]
+            )
+          : await this.pgPool.query(
+              `SELECT payload_json FROM zero_trust_deception_events ORDER BY created_at DESC LIMIT $1`,
+              [limit]
+            );
+        return res.rows
+          .map((r: any) => {
+            try {
+              return JSON.parse(r.payload_json);
+            } catch {
+              return null;
+            }
+          })
+          .filter(Boolean);
+      } catch (e) {}
+    }
+    return [];
   }
 
   // ===================== OVERVIEW COMPUTATION =====================

@@ -26,6 +26,7 @@ interface HeaderProps {
   activeTab: string;
   onTabChange: (tab: string) => void;
   onOpenLogin: () => void;
+  onOpenAccountSecurity?: () => void;
   onLogout: () => void;
   onGoHome: () => void;
   sessionTimeRemaining?: number | null;
@@ -43,6 +44,7 @@ export const Header: React.FC<HeaderProps> = ({
   activeTab,
   onTabChange,
   onOpenLogin,
+  onOpenAccountSecurity,
   onLogout,
   onGoHome,
   sessionTimeRemaining,
@@ -276,6 +278,18 @@ export const Header: React.FC<HeaderProps> = ({
                   {roleDisplay}
                 </span>
               </div>
+
+              {/* Account Security (Password, 2FA & Test Alert) */}
+              {onOpenAccountSecurity && (
+                <button
+                  onClick={onOpenAccountSecurity}
+                  title="Change Password, 2FA Authenticator & Test Alert Delivery"
+                  className="flex items-center gap-1 px-2 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/35 text-blue-300 border border-blue-500/30 transition cursor-pointer shrink-0"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span className="hidden lg:inline text-[11px] font-bold font-mono">Security</span>
+                </button>
+              )}
 
               {/* High-visibility Logout button with icon and label */}
               <button

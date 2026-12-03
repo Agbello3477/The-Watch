@@ -5,6 +5,8 @@ import { geoIPService } from '../threat/geoip-service';
 import { ddosDetector } from '../threat/ddos-detector';
 import { realtimeAlertHub } from '../alerts/realtime-alert-hub';
 import { socEngine } from '../soc/soc-engine';
+import { zeroTrustDeceptionEngine } from '../soc/zero-trust-deception-engine';
+import { generateBase32Secret, verifyTotpCode, buildOtpAuthUri } from './totp';
 
 export interface AuthSessionUser {
   id: string;
@@ -15,6 +17,7 @@ export interface AuthSessionUser {
   allowedSystems: string;
   lastLoginAt?: string;
   lastLoginIp?: string;
+  totpEnabled?: boolean;
 }
 
 export interface LoginResult {
@@ -22,13 +25,26 @@ export interface LoginResult {
   token?: string;
   user?: AuthSessionUser;
   error?: string;
-  code?: 'INVALID_CREDENTIALS' | 'ACCOUNT_LOCKED' | 'ACCOUNT_SUSPENDED' | 'RATE_LIMITED' | 'IP_QUARANTINED';
+  code?:
+    | 'INVALID_CREDENTIALS'
+    | 'ACCOUNT_LOCKED'
+    | 'ACCOUNT_SUSPENDED'
+    | 'RATE_LIMITED'
+    | 'IP_QUARANTINED'
+    | 'MFA_REQUIRED'
+    | 'INVALID_MFA_CODE';
+  requires2FA?: boolean;
   lockedUntil?: string;
 }
 
 export class AuthService {
   private readonly MAX_FAILED_ATTEMPTS = 5;
   private readonly LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+  // Server-side JWT revocation blacklist (jti -> expiryUnixSec) + per-user min valid iat
+  private revokedJtis: Map<string, number> = new Map();
+  private userTokensInvalidBefore: Map<string, number> = new Map();
+  // Live geo-velocity tracker for Zero-Trust Impossible-Travel enforcement
+  private lastUserGeo: Map<string, { ip: string; lat: number; lng: number; location: string; ts: number }> = new Map();
 
   /**
    * Timing-safe verification of plaintext password against stored PBKDF2 hash & salt
@@ -57,8 +73,9 @@ export class AuthService {
     password: string;
     ipAddress: string;
     userAgent?: string;
+    totpCode?: string;
   }): Promise<LoginResult> {
-    const { email, password, ipAddress, userAgent } = data;
+    const { email, password, ipAddress, userAgent, totpCode } = data;
     const cleanEmail = (email || '').toLowerCase().trim();
 
     // 1. Resolve GeoIP for location-aware audit logging
@@ -330,7 +347,27 @@ export class AuthService {
       };
     }
 
-    // 6. Successful Login: Update metrics & issue token
+    // 5b. Verify Optional TOTP 2FA if enabled on this account
+    if (user.totp_enabled && user.totp_secret) {
+      if (!totpCode) {
+        return {
+          success: false,
+          requires2FA: true,
+          code: 'MFA_REQUIRED',
+          error: 'Two-Factor Authentication (6-digit Authenticator code) is required.',
+        };
+      }
+      if (!verifyTotpCode(user.totp_secret, totpCode)) {
+        return {
+          success: false,
+          requires2FA: true,
+          code: 'INVALID_MFA_CODE',
+          error: 'Invalid or expired 6-digit Authenticator code. Please try again.',
+        };
+      }
+    }
+
+    // 6. Successful Login: Update metrics & issue bound JWT token
     await db.updateUserLoginMetrics(user.id, ipAddress);
 
     const sessionUser: AuthSessionUser = {
@@ -342,9 +379,17 @@ export class AuthService {
       allowedSystems: user.allowed_systems || 'ALL',
       lastLoginAt: new Date().toISOString(),
       lastLoginIp: ipAddress,
+      totpEnabled: Boolean(user.totp_enabled),
     };
 
-    const token = this.generateToken(sessionUser);
+    const token = this.generateToken(sessionUser, 24, { ipAddress, userAgent });
+    this.lastUserGeo.set(user.id, {
+      ip: ipAddress,
+      lat: geo.latitude,
+      lng: geo.longitude,
+      location: `${geo.city}, ${geo.country}`,
+      ts: Date.now(),
+    });
 
     const auditLog: UserAuditLog = {
       id: `ual-ok-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
@@ -373,22 +418,41 @@ export class AuthService {
   }
 
   /**
-   * Generates a cryptographically signed HMAC-SHA256 JWT token
+   * Generates a cryptographically signed HMAC-SHA256 JWT token with unique jti & session fingerprint binding
    */
-  public generateToken(user: AuthSessionUser, expiresInHours: number = 24): string {
+  public generateToken(
+    user: AuthSessionUser,
+    expiresInHours: number = 24,
+    binding?: { ipAddress?: string; userAgent?: string }
+  ): string {
     const header = {
       alg: 'HS256',
       typ: 'JWT',
     };
 
+    const jti = typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+    const uaHash = binding?.userAgent
+      ? crypto.createHash('sha256').update(binding.userAgent).digest('hex').slice(0, 16)
+      : undefined;
+
+    const nowMs = Date.now();
+    const minValidMs = this.userTokensInvalidBefore.get(user.id) || 0;
+    const iatMs = Math.max(nowMs, minValidMs + 1);
+    const iatSec = Math.floor(iatMs / 1000);
+
     const payload = {
+      jti,
       sub: user.id,
       email: user.email,
       name: user.fullName,
       role: user.role,
       allowedSystems: user.allowedSystems,
-      iat: Math.floor(Date.now() / 1000),
-      exp: Math.floor(Date.now() / 1000) + expiresInHours * 3600,
+      uaHash,
+      iat: iatSec,
+      iatMs,
+      exp: iatSec + expiresInHours * 3600,
     };
 
     const base64Header = Buffer.from(JSON.stringify(header)).toString('base64url');
@@ -402,7 +466,155 @@ export class AuthService {
   }
 
   /**
-   * Verifies and decodes HMAC-SHA256 JWT token
+   * Immediately revokes a single JWT token server-side (used on logout, timeout, or hijack)
+   */
+  public revokeToken(token: string): boolean {
+    const decoded = this.verifyToken(token);
+    if (!decoded) return false;
+    if (decoded.jti) {
+      this.revokedJtis.set(String(decoded.jti), decoded.exp || Math.floor(Date.now() / 1000) + 86400);
+    }
+    this.pruneExpiredRevocations();
+    return true;
+  }
+
+  /**
+   * Invalidates all previously issued tokens for a user (e.g. after password change or compromise)
+   */
+  public revokeAllUserTokens(userId: string): void {
+    this.userTokensInvalidBefore.set(userId, Date.now());
+  }
+
+  private pruneExpiredRevocations(): void {
+    const now = Math.floor(Date.now() / 1000);
+    for (const [jti, exp] of this.revokedJtis.entries()) {
+      if (exp < now) this.revokedJtis.delete(jti);
+    }
+  }
+
+  /**
+   * Live Zero-Trust Impossible-Travel velocity check on active sessions
+   */
+  public async checkLiveImpossibleTravel(params: {
+    userId: string;
+    email: string;
+    role: string;
+    ipAddress: string;
+  }): Promise<{ anomaly: boolean; velocityKmh?: number; distanceKm?: number }> {
+    const { userId, email, role, ipAddress } = params;
+    if (!ipAddress || ipAddress === '127.0.0.1' || ipAddress === '::1' || ipAddress === '::ffff:127.0.0.1') {
+      return { anomaly: false };
+    }
+
+    const prev = this.lastUserGeo.get(userId);
+    const geo = await geoIPService.resolve(ipAddress);
+    const now = Date.now();
+
+    if (prev && prev.ip !== ipAddress) {
+      const distanceKm = zeroTrustDeceptionEngine.calculateHaversineKm(
+        prev.lat,
+        prev.lng,
+        geo.latitude,
+        geo.longitude
+      );
+      const deltaMinutes = Math.max(0.5, (now - prev.ts) / 60000);
+      const velocityKmh = Math.round((distanceKm / deltaMinutes) * 60);
+
+      // Impossible physical travel (> 1500 km at > 1000 km/h across distinct countries/regions)
+      if (distanceKm > 1500 && velocityKmh > 1000) {
+        zeroTrustDeceptionEngine.recordZeroTrustAnomaly({
+          accountEmail: email,
+          role,
+          systemId: 'THE-WATCH-SOC',
+          anomalyType: 'IMPOSSIBLE_TRAVEL_GEO_VELOCITY',
+          originIp: prev.ip,
+          originLocation: prev.location,
+          originLat: prev.lat,
+          originLng: prev.lng,
+          anomalyIp: ipAddress,
+          anomalyLocation: `${geo.city}, ${geo.country}`,
+          anomalyLat: geo.latitude,
+          anomalyLng: geo.longitude,
+          timeDeltaMinutes: Math.max(1, Math.round(deltaMinutes)),
+        });
+        return { anomaly: true, velocityKmh, distanceKm };
+      }
+    }
+
+    this.lastUserGeo.set(userId, {
+      ip: ipAddress,
+      lat: geo.latitude,
+      lng: geo.longitude,
+      location: `${geo.city}, ${geo.country}`,
+      ts: now,
+    });
+    return { anomaly: false };
+  }
+
+  /**
+   * Self-service password change (verifies current password, enforces strength, revokes old tokens)
+   */
+  public async changePassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{ success: boolean; error?: string; message?: string }> {
+    const user = await db.getUserById(userId);
+    if (!user) return { success: false, error: 'User account not found.' };
+
+    if (!this.verifyPassword(currentPassword, user.password_hash, user.salt)) {
+      return { success: false, error: 'Current password is incorrect.' };
+    }
+
+    if (!newPassword || newPassword.length < 10) {
+      return { success: false, error: 'New password must be at least 10 characters long.' };
+    }
+
+    const { hash, salt } = hashPassword(newPassword);
+    await db.updateUserPassword(user.id, hash, salt);
+    this.revokeAllUserTokens(user.id);
+    return { success: true, message: 'Password updated successfully. Please sign in with your new password.' };
+  }
+
+  /**
+   * TOTP 2FA (Google / Microsoft Authenticator) Lifecycle
+   */
+  public async setupTotp(userId: string): Promise<{ success: boolean; secret?: string; otpAuthUri?: string; error?: string }> {
+    const user = await db.getUserById(userId);
+    if (!user) return { success: false, error: 'User not found.' };
+    const secret = generateBase32Secret(20);
+    await db.updateUserTotp(user.id, secret, false);
+    return {
+      success: true,
+      secret,
+      otpAuthUri: buildOtpAuthUri(user.email, secret, 'THE WATCH SOC'),
+    };
+  }
+
+  public async enableTotp(userId: string, code: string): Promise<{ success: boolean; message?: string; error?: string }> {
+    const user = await db.getUserById(userId);
+    if (!user || !user.totp_secret) {
+      return { success: false, error: 'Run 2FA setup first before verifying a code.' };
+    }
+    if (!verifyTotpCode(user.totp_secret, code)) {
+      return { success: false, error: 'Invalid 6-digit Authenticator code. Check device clock and try again.' };
+    }
+    await db.updateUserTotp(user.id, user.totp_secret, true);
+    return { success: true, message: 'Two-Factor Authentication (TOTP 2FA) is now ENABLED on your account.' };
+  }
+
+  public async disableTotp(userId: string, password: string): Promise<{ success: boolean; message?: string; error?: string }> {
+    const user = await db.getUserById(userId);
+    if (!user) return { success: false, error: 'User not found.' };
+    if (!this.verifyPassword(password, user.password_hash, user.salt)) {
+      return { success: false, error: 'Incorrect password.' };
+    }
+    await db.updateUserTotp(user.id, null, false);
+    return { success: true, message: 'Two-Factor Authentication has been disabled.' };
+  }
+
+  /**
+   * Verifies and decodes HMAC-SHA256 JWT token, rejecting revoked tokens
    */
   public verifyToken(token: string): any | null {
     try {
@@ -423,8 +635,19 @@ export class AuthService {
       }
 
       const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
-      if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (payload.exp && payload.exp < nowSec) {
         return null; // Expired token
+      }
+      if (payload.jti && this.revokedJtis.has(String(payload.jti))) {
+        return null; // Explicitly revoked (logged out / hijacked)
+      }
+      if (payload.sub && this.userTokensInvalidBefore.has(payload.sub)) {
+        const minIatMs = this.userTokensInvalidBefore.get(payload.sub)!;
+        const tokenIatMs = typeof payload.iatMs === 'number' ? payload.iatMs : (payload.iat || 0) * 1000;
+        if (tokenIatMs <= minIatMs) {
+          return null; // Invalidated by password change
+        }
       }
 
       return payload;

@@ -3,7 +3,7 @@ import { socEngine } from '../soc/soc-engine';
 import { zeroTrustDeceptionEngine } from '../soc/zero-trust-deception-engine';
 import { fileMalwareScanner, FileScanResult } from '../threat/file-malware-scanner';
 import { notificationDispatcher } from '../alerts/notification-dispatcher';
-import { authenticateUser, requireSuperAdmin, AuthenticatedUserRequest } from '../middleware/user-auth';
+import { authenticateUser, authenticateTenantOrUser, requireSuperAdmin, AuthenticatedUserRequest } from '../middleware/user-auth';
 import { db, getWATFormattedDate } from '../db/database';
 import { authService } from '../auth/auth-service';
 import { ingestQueue } from '../ingest/ingest-queue';
@@ -12,6 +12,39 @@ import { heuristicEngine } from '../threat/heuristic-engine';
 import { geoIPService } from '../threat/geoip-service';
 
 export const socRouter = Router();
+
+// Zero-Trust SOC Router Auth Gate:
+// - Cross-system endpoints (/blocklist/active-ips, /blocklist/check/:ip, /file-scan) require EITHER X-Telemetry-Key OR SOC Bearer JWT
+// - Browser CSP violation reports (/csp-report) remain open for portal browsers
+// - ALL other SOC War Room, Case, Playbook, Blocklist & Simulation routes require an authenticated SOC Bearer JWT
+socRouter.use((req, res, next) => {
+  if (req.method === 'POST' && req.path === '/csp-report') {
+    return next();
+  }
+  if (
+    req.path === '/blocklist/active-ips' ||
+    req.path.startsWith('/blocklist/check/') ||
+    (req.method === 'POST' && req.path === '/file-scan')
+  ) {
+    return authenticateTenantOrUser(req as any, res, next);
+  }
+  return authenticateUser(req as any, res, next);
+});
+
+// 1-Click Test Alert Delivery Verifier (verifies Email, SMS/Webhook & Live SOC Notification pipeline)
+socRouter.post('/alerts/test-delivery', async (req: AuthenticatedUserRequest, res: Response) => {
+  const actor = req.user?.fullName || req.user?.email || 'SOC Super Admin';
+  const dispatch = await notificationDispatcher.dispatchFailoverAlert({
+    reason: 'MANUAL_OPERATOR_DELIVERY_TEST',
+    systemId: 'THE-WATCH-SOC & NOUN-HRMS',
+    customMessage: `VERIFIED TEST ALERT initiated by ${actor} at ${getWATFormattedDate()}. Emergency Phone, Email, and SOC Audio Alert pipelines are operational.`,
+  });
+  res.json({
+    success: true,
+    dispatch,
+    timestampWat: getWATFormattedDate(),
+  });
+});
 
 // ─── 1. SOC Operational Metrics & KPIs ─────────────────────────
 socRouter.get('/metrics', (_req: Request, res: Response) => {

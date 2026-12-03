@@ -98,6 +98,7 @@ interface IpTraceResult {
 }
 
 interface RealtimeThreatAlertPromptProps {
+  isAuthenticated?: boolean;
   onViewWarRoom?: (alert: LiveThreatAlert) => void;
   onAlarmTriggered?: (alert: LiveThreatAlert) => void;
   onAlertNeutralized?: (alertId: string) => void;
@@ -321,6 +322,7 @@ function triggerOsSleepNotification(
 }
 
 export const RealtimeThreatAlertPrompt: React.FC<RealtimeThreatAlertPromptProps> = ({
+  isAuthenticated = false,
   onViewWarRoom,
   onAlarmTriggered,
   onAlertNeutralized,
@@ -742,8 +744,14 @@ export const RealtimeThreatAlertPrompt: React.FC<RealtimeThreatAlertPromptProps>
     [navigateToWatchScreen]
   );
 
-  // SSE Stream with Fallback Fast Polling
+  // SSE Stream with Fallback Fast Polling (authenticated sessions only)
   useEffect(() => {
+    const token = authStorage.getToken();
+    if (!isAuthenticated || !token) {
+      setIsConnected(false);
+      return;
+    }
+
     const rawApiUrl = (import.meta as any).env?.VITE_API_URL || '';
     const API_BASE = rawApiUrl ? `${rawApiUrl.replace(/\/$/, '')}/api/v1` : '/api/v1';
 
@@ -752,7 +760,9 @@ export const RealtimeThreatAlertPrompt: React.FC<RealtimeThreatAlertPromptProps>
 
     const connectSSE = () => {
       try {
-        eventSource = new EventSource(`${API_BASE}/threats/stream`);
+        const activeToken = authStorage.getToken();
+        if (!activeToken) return;
+        eventSource = new EventSource(`${API_BASE}/threats/stream?token=${encodeURIComponent(activeToken)}`);
 
         eventSource.onopen = () => {
           setIsConnected(true);
@@ -823,7 +833,7 @@ export const RealtimeThreatAlertPrompt: React.FC<RealtimeThreatAlertPromptProps>
       if (eventSource) eventSource.close();
       if (pollInterval) clearInterval(pollInterval);
     };
-  }, [pushAlert]);
+  }, [pushAlert, isAuthenticated]);
 
   const handleDismiss = (id: string) => {
     setAlerts((prev) => {

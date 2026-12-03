@@ -162,6 +162,7 @@ export interface AuthSessionUser {
   allowedSystems: string;
   lastLoginAt?: string;
   lastLoginIp?: string;
+  totpEnabled?: boolean;
 }
 
 export interface LoginResponse {
@@ -169,7 +170,15 @@ export interface LoginResponse {
   token?: string;
   user?: AuthSessionUser;
   error?: string;
-  code?: 'INVALID_CREDENTIALS' | 'ACCOUNT_LOCKED' | 'ACCOUNT_SUSPENDED' | 'RATE_LIMITED';
+  requires2FA?: boolean;
+  code?:
+    | 'INVALID_CREDENTIALS'
+    | 'ACCOUNT_LOCKED'
+    | 'ACCOUNT_SUSPENDED'
+    | 'RATE_LIMITED'
+    | 'IP_QUARANTINED'
+    | 'MFA_REQUIRED'
+    | 'INVALID_MFA_CODE';
   lockedUntil?: string;
 }
 

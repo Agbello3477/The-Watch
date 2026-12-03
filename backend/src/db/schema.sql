@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS users (
     locked_until TIMESTAMP WITH TIME ZONE,
     last_login_at TIMESTAMP WITH TIME ZONE,
     last_login_ip VARCHAR(64),
+    totp_secret VARCHAR(128),
+    totp_enabled BOOLEAN DEFAULT FALSE,
     created_by VARCHAR(255) DEFAULT 'SYSTEM',
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
@@ -164,7 +166,43 @@ CREATE TABLE IF NOT EXISTS soc_ip_blocklist (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS file_upload_scans (
+    scan_id VARCHAR(64) PRIMARY KEY,
+    allowed BOOLEAN NOT NULL,
+    verdict VARCHAR(32) NOT NULL,
+    risk_score INTEGER NOT NULL DEFAULT 0,
+    system_id VARCHAR(64) NOT NULL,
+    file_name VARCHAR(512) NOT NULL,
+    mime_type VARCHAR(128) NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 VARCHAR(128) NOT NULL,
+    md5 VARCHAR(64) NOT NULL,
+    uploader_email VARCHAR(255) NOT NULL,
+    uploader_name VARCHAR(255) NOT NULL,
+    uploader_role VARCHAR(64) NOT NULL,
+    client_ip VARCHAR(64) NOT NULL,
+    target_endpoint VARCHAR(512) NOT NULL,
+    scan_duration_ms INTEGER NOT NULL DEFAULT 1,
+    findings_json TEXT,
+    scanned_at_wat VARCHAR(64) NOT NULL,
+    scanned_at_iso TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS soc_cases (
+    id VARCHAR(64) PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS zero_trust_deception_events (
+    id VARCHAR(64) PRIMARY KEY,
+    event_type VARCHAR(64) NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Indices for rapid query observability, users, and incident filtering
+CREATE INDEX IF NOT EXISTS idx_file_upload_scans_time ON file_upload_scans (scanned_at_iso DESC);
 CREATE INDEX IF NOT EXISTS idx_soc_blocklist_ip_status ON soc_ip_blocklist (ip, status);
 CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
 CREATE INDEX IF NOT EXISTS idx_user_audit_time ON user_audit_logs (created_at DESC);

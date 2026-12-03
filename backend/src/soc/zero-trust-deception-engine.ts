@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { getWATFormattedDate } from '../db/database';
+import { db, getWATFormattedDate } from '../db/database';
 
 export interface HoneypotCanaryTrap {
   id: string;
@@ -371,12 +371,29 @@ export class ZeroTrustDeceptionEngine {
     };
   }
 
+  public async syncFromDatabase(): Promise<void> {
+    try {
+      const persisted = await db.getPersistedDeceptionEvents('ZERO_TRUST_ANOMALY', 30);
+      if (persisted.length > 0) {
+        const ids = new Set(persisted.map((e: any) => e.id));
+        const remaining = this.sessionEvents.filter((e) => !ids.has(e.id));
+        this.sessionEvents = [...persisted, ...remaining].slice(0, 30);
+      }
+    } catch {}
+  }
+
   public recordTrapHit(trapId: string, offendingIp: string): HoneypotCanaryTrap | undefined {
     const trap = this.traps.get(trapId);
     if (trap) {
       trap.hitsIntercepted += 1;
       trap.lastTriggeredWat = getWATFormattedDate();
       trap.lastOffendingIp = offendingIp;
+      db.saveDeceptionEvent(`TRAP-HIT-${Date.now()}`, 'HONEYPOT_HIT', {
+        trapId: trap.id,
+        trapName: trap.name,
+        offendingIp,
+        triggeredAtWat: trap.lastTriggeredWat,
+      }).catch(() => {});
     }
     return trap;
   }
@@ -431,6 +448,7 @@ export class ZeroTrustDeceptionEngine {
     if (this.sessionEvents.length > 20) {
       this.sessionEvents = this.sessionEvents.slice(0, 20);
     }
+    db.saveDeceptionEvent(evt.id, 'ZERO_TRUST_ANOMALY', evt).catch(() => {});
     return evt;
   }
 

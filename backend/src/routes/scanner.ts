@@ -3,8 +3,10 @@ import dns from 'dns';
 import net from 'net';
 import { geoIPService } from '../threat/geoip-service';
 import { getWATFormattedDate } from '../db/database';
+import { authenticateUser } from '../middleware/user-auth';
 
 export const scannerRouter = Router();
+scannerRouter.use(authenticateUser);
 
 export interface PortScanResult {
   port: number;

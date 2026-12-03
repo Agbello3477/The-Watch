@@ -5,8 +5,10 @@ import { realtimeAlertHub } from '../alerts/realtime-alert-hub';
 import { socEngine } from '../soc/soc-engine';
 import { notificationDispatcher } from '../alerts/notification-dispatcher';
 import { CONFIG } from '../config';
+import { authenticateUser } from '../middleware/user-auth';
 
 export const threatsRouter = Router();
+threatsRouter.use(authenticateUser);
 
 /**
  * Real-time SSE stream for active SOC Threat alerts
