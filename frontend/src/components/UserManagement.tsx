@@ -23,7 +23,11 @@ import {
   LogIn,
   LogOut,
   Search,
-  Filter
+  Filter,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight
 } from 'lucide-react';
 import { api, authStorage } from '../services/api';
 import { User, UserAuditLog, AuthSessionUser } from '../types/dashboard';
@@ -52,10 +56,12 @@ export const UserManagement: React.FC<UserManagementProps> = ({ currentUser }) =
   // Status Action Feedback
   const [actionFeedback, setActionFeedback] = useState<{ id: string; message: string; type: 'success' | 'error' } | null>(null);
 
-  // Audit Log Filtering & Live State
+  // Audit Log Filtering, Pagination & Live State
   const [auditSearchTerm, setAuditSearchTerm] = useState('');
   const [auditActionFilter, setAuditActionFilter] = useState<'ALL' | 'LOGIN' | 'LOGOUT' | 'CLICK' | 'DOWNLOAD' | 'ADMIN'>('ALL');
   const [auditSystemFilter, setAuditSystemFilter] = useState<'ALL' | 'NOUN-HRMS' | 'THE_WATCH'>('ALL');
+  const [auditPage, setAuditPage] = useState<number>(1);
+  const [auditPageSize, setAuditPageSize] = useState<number>(10);
   const [liveStreamConnected, setLiveStreamConnected] = useState(false);
 
   const fetchData = async () => {
@@ -63,7 +69,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({ currentUser }) =
     try {
       const [usersRes, auditRes] = await Promise.all([
         api.getUsers(),
-        api.getUserAuditLogs(150),
+        api.getUserAuditLogs(300),
       ]);
       if (usersRes.users) setUsers(usersRes.users);
       if (auditRes.logs) setAuditLogs(auditRes.logs);
@@ -96,7 +102,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({ currentUser }) =
           if (incoming && incoming.id) {
             setAuditLogs((prev) => {
               if (prev.some((x) => x.id === incoming.id)) return prev;
-              return [incoming, ...prev.slice(0, 200)];
+              return [incoming, ...prev.slice(0, 300)];
             });
           }
         } catch (err) {
@@ -200,6 +206,68 @@ export const UserManagement: React.FC<UserManagementProps> = ({ currentUser }) =
   const activeCount = users.filter((u) => u.status === 'ACTIVE').length;
   const suspendedCount = users.filter((u) => u.status === 'SUSPENDED').length;
   const superAdminCount = users.filter((u) => u.role === 'SUPER_ADMIN').length;
+
+  const filteredAuditLogs = auditLogs.filter((log) => {
+    // System Scope filter
+    if (auditSystemFilter === 'NOUN-HRMS' && (log.system_id || 'NOUN-HRMS') !== 'NOUN-HRMS') return false;
+    if (auditSystemFilter === 'THE_WATCH' && log.system_id !== 'The Watch' && log.system_id !== 'THE_WATCH') return false;
+
+    // Action filter
+    if (auditActionFilter === 'LOGIN' && log.action !== 'LOGIN_SUCCESS' && log.action !== 'LOGIN_FAILED') return false;
+    if (auditActionFilter === 'LOGOUT' && log.action !== 'LOGOUT') return false;
+    if (auditActionFilter === 'CLICK' && log.action !== 'CLICK') return false;
+    if (auditActionFilter === 'DOWNLOAD' && log.action !== 'DOWNLOAD') return false;
+    if (auditActionFilter === 'ADMIN' && !['ACCOUNT_CREATED', 'ACCOUNT_SUSPENDED', 'ACCOUNT_ACTIVATED', 'ACCOUNT_DELETED'].includes(log.action)) return false;
+
+    if (auditSearchTerm.trim()) {
+      const term = auditSearchTerm.toLowerCase();
+      const match =
+        log.email?.toLowerCase().includes(term) ||
+        log.full_name?.toLowerCase().includes(term) ||
+        log.role?.toLowerCase().includes(term) ||
+        log.system_id?.toLowerCase().includes(term) ||
+        log.ip_address?.toLowerCase().includes(term) ||
+        log.location?.toLowerCase().includes(term) ||
+        log.details?.toLowerCase().includes(term) ||
+        log.action?.toLowerCase().includes(term);
+      if (!match) return false;
+    }
+    return true;
+  });
+
+  const auditTotalItems = filteredAuditLogs.length;
+  const auditTotalPages = Math.max(1, Math.ceil(auditTotalItems / auditPageSize));
+  const safeAuditPage = Math.min(auditPage, auditTotalPages);
+  const auditStartIndex = (safeAuditPage - 1) * auditPageSize;
+  const auditEndIndex = Math.min(auditStartIndex + auditPageSize, auditTotalItems);
+  const paginatedAuditLogs = filteredAuditLogs.slice(auditStartIndex, auditEndIndex);
+
+  useEffect(() => {
+    setAuditPage(1);
+  }, [auditSearchTerm, auditActionFilter, auditSystemFilter, auditPageSize]);
+
+  useEffect(() => {
+    if (auditPage > auditTotalPages) {
+      setAuditPage(auditTotalPages);
+    }
+  }, [auditPage, auditTotalPages]);
+
+  const getAuditVisiblePages = (): (number | 'ellipsis')[] => {
+    if (auditTotalPages <= 7) {
+      return Array.from({ length: auditTotalPages }, (_, idx) => idx + 1);
+    }
+    const pages: (number | 'ellipsis')[] = [1];
+    const windowStart = Math.max(2, safeAuditPage - 1);
+    const windowEnd = Math.min(auditTotalPages - 1, safeAuditPage + 1);
+
+    if (windowStart > 2) pages.push('ellipsis');
+    for (let p = windowStart; p <= windowEnd; p++) {
+      pages.push(p);
+    }
+    if (windowEnd < auditTotalPages - 1) pages.push('ellipsis');
+    pages.push(auditTotalPages);
+    return pages;
+  };
 
   return (
     <div className="space-y-6">
@@ -550,35 +618,14 @@ export const UserManagement: React.FC<UserManagementProps> = ({ currentUser }) =
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 bg-slate-900/40">
-                {auditLogs
-                  .filter((log) => {
-                    // System Scope filter
-                    if (auditSystemFilter === 'NOUN-HRMS' && (log.system_id || 'NOUN-HRMS') !== 'NOUN-HRMS') return false;
-                    if (auditSystemFilter === 'THE_WATCH' && log.system_id !== 'The Watch' && log.system_id !== 'THE_WATCH') return false;
-
-                    // Action filter
-                    if (auditActionFilter === 'LOGIN' && log.action !== 'LOGIN_SUCCESS' && log.action !== 'LOGIN_FAILED') return false;
-                    if (auditActionFilter === 'LOGOUT' && log.action !== 'LOGOUT') return false;
-                    if (auditActionFilter === 'CLICK' && log.action !== 'CLICK') return false;
-                    if (auditActionFilter === 'DOWNLOAD' && log.action !== 'DOWNLOAD') return false;
-                    if (auditActionFilter === 'ADMIN' && !['ACCOUNT_CREATED', 'ACCOUNT_SUSPENDED', 'ACCOUNT_ACTIVATED', 'ACCOUNT_DELETED'].includes(log.action)) return false;
-
-                    if (auditSearchTerm.trim()) {
-                      const term = auditSearchTerm.toLowerCase();
-                      const match = 
-                        log.email?.toLowerCase().includes(term) ||
-                        log.full_name?.toLowerCase().includes(term) ||
-                        log.role?.toLowerCase().includes(term) ||
-                        log.system_id?.toLowerCase().includes(term) ||
-                        log.ip_address?.toLowerCase().includes(term) ||
-                        log.location?.toLowerCase().includes(term) ||
-                        log.details?.toLowerCase().includes(term) ||
-                        log.action?.toLowerCase().includes(term);
-                      if (!match) return false;
-                    }
-                    return true;
-                  })
-                  .map((log) => {
+                {paginatedAuditLogs.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="px-4 py-8 text-center text-slate-500 font-semibold">
+                      No platform activity records matching active filters.
+                    </td>
+                  </tr>
+                ) : (
+                  paginatedAuditLogs.map((log) => {
                     const role = log.role || 'SOC_ANALYST';
                     const location = log.location || (log.geo_city ? `${log.geo_city}, ${log.geo_country}` : 'Abuja, Nigeria (AS37154)');
                     const fullName = log.full_name || (log.email ? log.email.split('@')[0] : 'Unknown Staff');
@@ -730,10 +777,112 @@ export const UserManagement: React.FC<UserManagementProps> = ({ currentUser }) =
                         </td>
                       </tr>
                     );
-                  })}
+                  })
+                )}
               </tbody>
             </table>
           </div>
+
+          {/* Audit Trail Pagination Controls */}
+          {auditTotalItems > 0 && (
+            <nav
+              aria-label="Platform activity and security audit pagination"
+              className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs font-mono"
+            >
+              <div className="flex flex-wrap items-center gap-3 text-slate-400">
+                <span>
+                  Showing <span className="font-bold text-slate-200">{auditStartIndex + 1}</span>–
+                  <span className="font-bold text-slate-200">{auditEndIndex}</span> of{' '}
+                  <span className="font-bold text-slate-200">{auditTotalItems}</span> events
+                </span>
+                <label className="flex items-center gap-1.5">
+                  <span className="text-slate-400">Rows:</span>
+                  <select
+                    value={auditPageSize}
+                    onChange={(e) => setAuditPageSize(Number(e.target.value))}
+                    aria-label="Audit events per page"
+                    className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1 text-slate-200 font-semibold focus:outline-none focus:border-cyan-500 cursor-pointer"
+                  >
+                    {[10, 25, 50].map((size) => (
+                      <option key={size} value={size}>
+                        {size}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="flex items-center gap-1 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setAuditPage(1)}
+                  disabled={safeAuditPage === 1}
+                  aria-label="First page"
+                  title="First page"
+                  className="p-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                >
+                  <ChevronsLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAuditPage((p) => Math.max(1, p - 1))}
+                  disabled={safeAuditPage === 1}
+                  aria-label="Previous page"
+                  title="Previous page"
+                  className="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition flex items-center gap-1 font-semibold cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Prev</span>
+                </button>
+
+                <div className="flex items-center gap-1 mx-1">
+                  {getAuditVisiblePages().map((item, idx) =>
+                    item === 'ellipsis' ? (
+                      <span key={`audit-ellipsis-${idx}`} className="px-1.5 text-slate-500 select-none">
+                        …
+                      </span>
+                    ) : (
+                      <button
+                        key={item}
+                        type="button"
+                        onClick={() => setAuditPage(item)}
+                        aria-current={safeAuditPage === item ? 'page' : undefined}
+                        className={`min-w-[28px] h-7 px-2 rounded-lg font-bold transition cursor-pointer ${
+                          safeAuditPage === item
+                            ? 'bg-cyan-600 text-white border border-cyan-500 shadow shadow-cyan-600/20'
+                            : 'bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white'
+                        }`}
+                      >
+                        {item}
+                      </button>
+                    )
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setAuditPage((p) => Math.min(auditTotalPages, p + 1))}
+                  disabled={safeAuditPage === auditTotalPages}
+                  aria-label="Next page"
+                  title="Next page"
+                  className="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition flex items-center gap-1 font-semibold cursor-pointer"
+                >
+                  <span className="hidden sm:inline">Next</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAuditPage(auditTotalPages)}
+                  disabled={safeAuditPage === auditTotalPages}
+                  aria-label="Last page"
+                  title="Last page"
+                  className="p-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                >
+                  <ChevronsRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </nav>
+          )}
         </div>
       )}
 
