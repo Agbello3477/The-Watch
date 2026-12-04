@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   AlertOctagon,
   CheckCircle,
@@ -18,6 +18,10 @@ import {
   Crosshair,
   Download,
   FileText,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
 } from 'lucide-react';
 import { ThreatIncident } from '../types/dashboard';
 import { api } from '../services/api';
@@ -32,6 +36,8 @@ export const IncidentFeed: React.FC<IncidentFeedProps> = ({ incidents, onUpdateS
   const [selectedIncident, setSelectedIncident] = useState<ThreatIncident | null>(null);
   const [severityFilter, setSeverityFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<number>(10);
   const [loadingActionId, setLoadingActionId] = useState<string | null>(null);
   const [traceData, setTraceData] = useState<any | null>(null);
   const [isTracingIp, setIsTracingIp] = useState<boolean>(false);
@@ -112,6 +118,40 @@ export const IncidentFeed: React.FC<IncidentFeedProps> = ({ incidents, onUpdateS
     if (statusFilter !== 'ALL' && inc.status !== statusFilter) return false;
     return true;
   });
+
+  const totalItems = filteredIncidents.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+  const startIndex = (safeCurrentPage - 1) * pageSize;
+  const endIndex = Math.min(startIndex + pageSize, totalItems);
+  const paginatedIncidents = filteredIncidents.slice(startIndex, endIndex);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [severityFilter, statusFilter, pageSize]);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
+  const getVisiblePageNumbers = (): (number | 'ellipsis')[] => {
+    if (totalPages <= 7) {
+      return Array.from({ length: totalPages }, (_, idx) => idx + 1);
+    }
+    const pages: (number | 'ellipsis')[] = [1];
+    const windowStart = Math.max(2, safeCurrentPage - 1);
+    const windowEnd = Math.min(totalPages - 1, safeCurrentPage + 1);
+
+    if (windowStart > 2) pages.push('ellipsis');
+    for (let p = windowStart; p <= windowEnd; p++) {
+      pages.push(p);
+    }
+    if (windowEnd < totalPages - 1) pages.push('ellipsis');
+    pages.push(totalPages);
+    return pages;
+  };
 
   const getSeverityBadge = (severity: string) => {
     return (
@@ -237,14 +277,14 @@ export const IncidentFeed: React.FC<IncidentFeedProps> = ({ incidents, onUpdateS
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-700 block md:table-row-group">
-            {filteredIncidents.length === 0 ? (
+            {paginatedIncidents.length === 0 ? (
               <tr>
                 <td colSpan={7} className="py-8 text-center text-slate-500 font-semibold">
                   ✓ No threat incidents matching active filters.
                 </td>
               </tr>
             ) : (
-              filteredIncidents.map((inc) => (
+              paginatedIncidents.map((inc) => (
                 <tr key={inc.id} className="odd:bg-slate-900 even:bg-slate-800/35 hover:bg-slate-800/80 transition block md:table-row rounded-lg md:rounded-none mb-3 md:mb-0 p-3 md:p-0 border border-slate-700 md:border-none">
                   <td className="py-2 md:py-3 px-0 md:px-3 block md:table-cell">
                     <div className="flex items-center gap-2">
@@ -379,6 +419,107 @@ export const IncidentFeed: React.FC<IncidentFeedProps> = ({ incidents, onUpdateS
           </tbody>
         </table>
       </div>
+
+      {/* Pagination Controls */}
+      {totalItems > 0 && (
+        <nav
+          aria-label="Threat incident triage pagination"
+          className="mt-4 pt-3 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-3 text-slate-400">
+            <span>
+              Showing <span className="font-mono font-bold text-slate-200">{startIndex + 1}</span>–
+              <span className="font-mono font-bold text-slate-200">{endIndex}</span> of{' '}
+              <span className="font-mono font-bold text-slate-200">{totalItems}</span> incidents
+            </span>
+            <label className="flex items-center gap-1.5">
+              <span className="text-slate-400">Rows:</span>
+              <select
+                value={pageSize}
+                onChange={(e) => setPageSize(Number(e.target.value))}
+                aria-label="Incidents per page"
+                className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1 text-slate-200 font-mono font-semibold focus:outline-none focus:border-blue-500 cursor-pointer"
+              >
+                {[10, 25, 50].map((size) => (
+                  <option key={size} value={size}>
+                    {size}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="flex items-center gap-1 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setCurrentPage(1)}
+              disabled={safeCurrentPage === 1}
+              aria-label="First page"
+              title="First page"
+              className="p-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+            >
+              <ChevronsLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              disabled={safeCurrentPage === 1}
+              aria-label="Previous page"
+              title="Previous page"
+              className="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition flex items-center gap-1 font-semibold cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Prev</span>
+            </button>
+
+            <div className="flex items-center gap-1 mx-1">
+              {getVisiblePageNumbers().map((item, idx) =>
+                item === 'ellipsis' ? (
+                  <span key={`ellipsis-${idx}`} className="px-1.5 text-slate-500 font-mono select-none">
+                    …
+                  </span>
+                ) : (
+                  <button
+                    key={item}
+                    type="button"
+                    onClick={() => setCurrentPage(item)}
+                    aria-current={safeCurrentPage === item ? 'page' : undefined}
+                    className={`min-w-[28px] h-7 px-2 rounded-lg font-mono font-bold transition cursor-pointer ${
+                      safeCurrentPage === item
+                        ? 'bg-blue-600 text-white border border-blue-500 shadow'
+                        : 'bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white'
+                    }`}
+                  >
+                    {item}
+                  </button>
+                )
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              disabled={safeCurrentPage === totalPages}
+              aria-label="Next page"
+              title="Next page"
+              className="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition flex items-center gap-1 font-semibold cursor-pointer"
+            >
+              <span className="hidden sm:inline">Next</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setCurrentPage(totalPages)}
+              disabled={safeCurrentPage === totalPages}
+              aria-label="Last page"
+              title="Last page"
+              className="p-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+            >
+              <ChevronsRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </nav>
+      )}
 
       {/* Forensics & Mitigation Details Modal */}
       {selectedIncident && (

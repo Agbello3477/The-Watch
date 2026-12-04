@@ -188,7 +188,7 @@ export const App: React.FC = () => {
         api.getOverview(selectedSystem || undefined),
         api.getThreatMap(selectedSystem || undefined),
         api.getProbes(selectedSystem || undefined),
-        api.getIncidents({ systemId: selectedSystem || undefined, limit: 50 }),
+        api.getIncidents({ systemId: selectedSystem || undefined, limit: 250 }),
         api.getQueryMetrics(selectedSystem || undefined, false),
         api.getAdvisorRecommendations(selectedSystem || undefined),
       ]);
